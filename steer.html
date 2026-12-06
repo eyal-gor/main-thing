@@ -32,7 +32,7 @@ a{color:var(--accent2)}
 #sb .sbbtn{display:flex;align-items:center;gap:10px;margin:0 8px;padding:8px 10px;border:0;background:none;border-radius:10px;cursor:pointer;text-align:left;font-size:14px;color:var(--ink)}
 #sb .sbbtn:hover,#sb .sbbtn.on{background:var(--hov)}
 #sb .sbbtn .ic{width:18px;text-align:center;color:var(--ink2)}
-#sess{margin:6px 8px 0}
+#sess{margin:6px 8px 0;flex:0 1 auto;min-height:140px;overflow-y:auto}
 #sess .thh,#threads .thh{display:flex;justify-content:space-between}
 #sesslist,#runlist{list-style:none;margin:0;padding:0}
 #sesslist li,#runlist li{display:grid;grid-template-columns:auto 1fr auto;gap:2px 8px;align-items:center;padding:6px 10px;border-radius:10px;cursor:pointer;font-size:13.5px;line-height:1.25}
@@ -67,6 +67,9 @@ a{color:var(--accent2)}
 #sess .rc .x{display:none;border:0;background:none;color:var(--mute);cursor:pointer;font-size:12px;padding:0;width:18px;height:18px;border-radius:5px}
 #sess .rc .x:hover{background:var(--line);color:var(--ink)}
 #sess li:hover .rc .x{display:block}
+#sess li.th .tx{display:none;position:absolute;right:10px;top:6px;border:0;background:none;color:var(--mute);cursor:pointer;font-size:12px;width:18px;height:18px;border-radius:5px;padding:0}
+#sess li.th:hover .tx{display:block}
+#sess li.th .tx:hover{background:var(--line);color:var(--ink)}
 #sess li:hover .rc .st{display:none}
 #cerver{border-top:1px solid var(--line);padding:10px 10px 8px;font-size:12.5px}
 #cerver .cvh{display:flex;align-items:center;gap:8px;margin-bottom:6px}
@@ -118,7 +121,7 @@ body.sessmode .bar{display:none!important}
 #thlist li .dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--accent2);margin-left:6px;vertical-align:middle}
 #elsewhere{margin-top:22px;font-size:14px;color:var(--mute);text-align:center}
 #elsewhere button{border:1px solid var(--line);background:var(--bg);border-radius:999px;padding:2px 12px;margin-left:6px;cursor:pointer;color:var(--ink2);font-size:13px}
-#nmt{flex:1;min-height:0;margin:10px 8px 0;padding:8px 0;border-top:1px solid var(--line);overflow-y:auto}
+#nmt{flex:1 0 auto;min-height:110px;max-height:34vh;margin:10px 8px 0;padding:8px 0;border-top:1px solid var(--line);overflow-y:auto}
 #nmt .nmth{display:flex;align-items:center;justify-content:space-between;padding:0 10px 4px;font-size:12px;font-weight:600;color:var(--mute)}
 #nmt .nmth .fold{display:flex;align-items:center;gap:6px;width:auto;height:auto;padding:2px 4px;font:inherit;color:inherit;font-size:12px;font-weight:600}
 #nmt .car{display:inline-block;transition:transform .15s;font-size:10px}
@@ -402,7 +405,7 @@ body.sessmode .bar{display:none!important}
   <ol id="laterlist"></ol><div class="nmtchg" id="nmtchg" hidden>Changed. Sent with your next message.</div></section>
   <section id="cerver"><div class="cvh"><b>Cerver</b><span id="cvstate"></span></div><div id="cvbody"></div></section>
   <div class="foot"><div class="status" id="status"><i></i><span id="stxt">connecting…</span></div>
-  <span class="setwrap"><button type="button" id="setbtn" title="Settings" aria-label="Settings">⚙</button><div id="setp" hidden><label><input type="checkbox" id="setconfirm"> Ask before closing a session</label></div></span><div class="theme" id="theme" role="group" aria-label="Theme"><button type="button" data-t="light">Light</button><button type="button" data-t="dark">Dark</button><button type="button" data-t="auto">Auto</button></div></div>
+  <span class="setwrap"><button type="button" id="setbtn" title="Settings" aria-label="Settings">⚙</button><div id="setp" hidden><label><input type="checkbox" id="setconfirm"> Ask before closing a session or thread</label></div></span><div class="theme" id="theme" role="group" aria-label="Theme"><button type="button" data-t="light">Light</button><button type="button" data-t="dark">Dark</button><button type="button" data-t="auto">Auto</button></div></div>
 </aside>
 <div id="scrim"></div>
 <button type="button" id="sbtoggle" aria-label="Menu">☰</button>
@@ -699,14 +702,15 @@ function ago(s){ return s<60?'now':s<3600?Math.round(s/60)+' min':Math.round(s/3
 function sessRow(r){ return '<li data-s="'+esc(r.id)+'" class="'+(SV===r.id?'on':'')+'"><span class="tool '+r.tool+'" title="'+(r.tool==='claude'?'Claude Code':'Codex')+'">'+LOGO[r.tool]+'</span><span>'+esc(r.project)+'</span><span class="rc"><span class="st'+(r.busy?' busy':'')+'" title="'+(r.busy?'working':'idle')+'"></span><button type="button" class="x" data-close="'+esc(r.id)+'" title="Close: hide it from the list (it comes back if it does something new)" aria-label="Close session">✕</button></span><small>'+esc(r.title)+' · '+ago(r.idle_s)+'</small></li>'; }
 function projKey(cwd){ return (cwd||'').replace(/[\/_.]/g,'-'); }
 function thRows(ids){ return ids.map(function(t){ var src=$('thlist').querySelector('li[data-t="'+t+'"]'); var inner=src?src.innerHTML.replace('class="dot"','class="thdot"'):esc(thLabel(t));
-  return '<li class="th'+(!SV&&!NEWC&&SEL===t?' on':'')+'" data-t="'+esc(t)+'"><span>'+inner+'</span></li>'; }).join(''); }
+  return '<li class="th'+(!SV&&!NEWC&&SEL===t?' on':'')+'" data-t="'+esc(t)+'"><span>'+inner+'</span><button type="button" class="x tx" data-closet="'+esc(t)+'" title="Close this thread (it comes back when Claude replies in it)" aria-label="Close thread">✕</button></li>'; }).join(''); }
+function thClosed(t){ var k='th:'+t; return CLOSED[k]&&((CURS[t]||{}).v||0)<=CLOSED[k]; }
 function paintSess(){
   var open=SESS.filter(function(r){return !isClosed(r)});
   var live=open.filter(function(r){return r.kind!=='run'}), runs=open.filter(function(r){return r.kind==='run'});
   // each Main Thing thread sits under the newest session of its project
   var byProj={}, used={}; live.forEach(function(r){ var k=projKey(r.cwd); if(r.tool==='claude'&&!byProj[k]) byProj[k]=r.id; });
-  var under={}; Object.keys(TH||{}).forEach(function(t){ var p=TH[t]&&TH[t].project, sid=p&&byProj[p]; if(sid){ (under[sid]=under[sid]||[]).push(t); used[t]=1; } });
-  var loose=Object.keys(TH||{}).filter(function(t){return !used[t]});
+  var under={}; Object.keys(TH||{}).filter(function(t){return !thClosed(t)}).forEach(function(t){ var p=TH[t]&&TH[t].project, sid=p&&byProj[p]; if(sid){ (under[sid]=under[sid]||[]).push(t); used[t]=1; } });
+  var loose=Object.keys(TH||{}).filter(function(t){return !used[t]&&!thClosed(t)});
   $('sesslist').innerHTML=(live.map(function(r){ return sessRow(r)+(under[r.id]?thRows(under[r.id]):''); }).join('')||'<li style="cursor:default;color:var(--mute)">None in the last day.</li>')+
     (loose.length?'<li class="grp" style="cursor:default;color:var(--mute);font-size:11.5px;padding-top:10px">Threads without a live session</li>'+thRows(loose):'');
   var nb=live.filter(function(r){return r.busy}).length; $('sesscount').textContent=nb?'· '+nb+' working':'';
@@ -717,7 +721,7 @@ function loadSess(){ fetch('/sessions?t='+Date.now(),{cache:'no-store'}).then(fu
 $('runsbtn').onclick=function(){ runsOpen=!runsOpen; paintSess(); };
 function openSess(id){ SV=id; NEWC=null; $('sessv').hidden=false; var r0=SESS.find(function(x){return x.id===id}); svComposer(r0?r0.tool:(id.indexOf('codex:')===0?'codex':'claude'), r0&&r0.kind); document.body.classList.add('sessmode'); paintSess(); loadSV(true); }
 function closeSess(){ SV=null; NEWC=null; SVWAIT=null; $('sessv').hidden=true; document.body.classList.remove('sessmode'); paintSess(); }
-['sesslist','runlist'].forEach(function(id){ $(id).addEventListener('click',function(e){ var x=e.target.closest('button[data-close]'); if(x){ e.stopPropagation(); var r=SESS.find(function(s){return s.id===x.dataset.close}); if(SET.confirmClose&&!confirm('Close '+(r?r.project:'this session')+'? It leaves the list (it keeps running, and comes back if it does something new).')) return; CLOSED[x.dataset.close]=(r&&r.mt)||Date.now()/1000; try{localStorage.setItem('steer-closed',JSON.stringify(CLOSED))}catch(err){} if(SV===x.dataset.close) closeSess(); paintSess(); return; } var t=e.target.closest('li[data-t]'); if(t){ if(SV||NEWC) closeSess(); var src=$('thlist').querySelector('li[data-t="'+t.dataset.t+'"]'); if(src) src.click(); paintSess(); return; } var li=e.target.closest('li[data-s]'); if(li) openSess(li.dataset.s); }); });
+['sesslist','runlist'].forEach(function(id){ $(id).addEventListener('click',function(e){ var xt=e.target.closest('button[data-closet]'); if(xt){ e.stopPropagation(); var t0=xt.dataset.closet; if(SET.confirmClose&&!confirm('Close the thread “'+thLabel(t0)+'”? It leaves the list and comes back when Claude replies in it.')) return; CLOSED['th:'+t0]=(CURS[t0]||{}).v||1; try{localStorage.setItem('steer-closed',JSON.stringify(CLOSED))}catch(err){} paintSess(); return; } var x=e.target.closest('button[data-close]'); if(x){ e.stopPropagation(); var r=SESS.find(function(s){return s.id===x.dataset.close}); if(SET.confirmClose&&!confirm('Close '+(r?r.project:'this session')+'? It leaves the list (it keeps running, and comes back if it does something new).')) return; CLOSED[x.dataset.close]=(r&&r.mt)||Date.now()/1000; try{localStorage.setItem('steer-closed',JSON.stringify(CLOSED))}catch(err){} if(SV===x.dataset.close) closeSess(); paintSess(); return; } var t=e.target.closest('li[data-t]'); if(t){ if(SV||NEWC) closeSess(); var src=$('thlist').querySelector('li[data-t="'+t.dataset.t+'"]'); if(src) src.click(); paintSess(); return; } var li=e.target.closest('li[data-s]'); if(li) openSess(li.dataset.s); }); });
 $('svback').onclick=closeSess;
 var SET={confirmClose:true}; try{ Object.assign(SET,JSON.parse(localStorage.getItem('steer-settings')||'{}')); }catch(e){}
 $('setconfirm').checked=!!SET.confirmClose;
