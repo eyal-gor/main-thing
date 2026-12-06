@@ -272,23 +272,105 @@ def cerver_callback(qs):
                   "code_verifier": p[0], "client_id": c.get("client_id", ""), "redirect_uri": p[1]}, form=True)
     if st >= 300 or not r.get("access_token"): return "Not connected: " + str(r.get("error_description") or r.get("error") or st)
     c.update(token=r["access_token"], refresh=r.get("refresh_token"), at=time.time()); _cerver_save(c)
+    _STATUS["v"] = None
     return None
 
 
-def cerver_status():
+_STATUS = {"t": 0, "v": None}
+
+
+def cerver_status(fresh=False):
+    """Cached for 10 minutes: every call to Cerver keeps its database awake (and billed)."""
+    if not fresh and _STATUS["v"] is not None and time.time() - _STATUS["t"] < 600 and _cerver_load().get("token"):
+        return _STATUS["v"]
+    v = _cerver_status()
+    _STATUS.update(t=time.time(), v=v)
+    return v
+
+
+def _cerver_status():
     c = _cerver_load(); tok = c.get("token")
     if not tok: return {"connected": False}
     st, me = _http("GET", "/v2/auth/whoami", token=tok)
     if st == 401 and c.get("refresh"):
         st2, r = _http("POST", "/oauth/token", {"grant_type": "refresh_token", "refresh_token": c["refresh"], "client_id": c.get("client_id", "")}, form=True)
         if st2 < 300 and r.get("access_token"): c["token"] = tok = r["access_token"]; _cerver_save(c); st, me = _http("GET", "/v2/auth/whoami", token=tok)
-    if st == 401: return {"connected": False, "removed": True}
+    if st == 401:  # the connection was removed on cerver.ai
+        [c.pop(k, None) for k in ("token", "refresh", "at")]; _cerver_save(c)
+        return {"connected": False, "removed": True}
     if st >= 300: return {"connected": True, "error": me.get("error") or "Cerver answered %d" % st}
     _, pool = _http("GET", "/v2/pool", token=tok)
     comps = pool.get("computers") or pool.get("computes") or pool.get("machines") or []
     return {"connected": True, "account": me.get("email") or me.get("name") or me.get("account_id"),
             "computers": [{"id": x.get("compute_id") or x.get("id"), "name": x.get("name") or x.get("label"),
-                           "state": x.get("state") or ("free" if x.get("online") else "offline"), "mine": bool(x.get("mine"))} for x in comps][:30]}
+                           "state": x.get("state") or ("free" if x.get("online") else "offline"), "mine": bool(x.get("mine")),
+                           "here": _is_here(x)} for x in comps][:30]}
+
+
+def _is_here(x):
+    """True for the Cerver computer that is this Mac (its relay registers under the hostname)."""
+    import socket
+    h = socket.gethostname().split(".")[0].lower()
+    return h in {str(x.get("relay_name") or "").lower(), str(x.get("name") or "").lower()}
+
+
+PHONES = os.path.join(HOME, "phones")  # paired devices (no extension: never served)
+_PAIR = {"code": None, "exp": 0, "tries": 0}
+
+
+def _phone_tokens():
+    try: return json.load(open(PHONES))
+    except Exception: return {}
+
+
+def net_address():
+    """This Mac's Cerver net address (100.96.x.x), if Cerver net is up."""
+    import subprocess
+    try: out = subprocess.run(["ifconfig"], capture_output=True, text=True, timeout=3).stdout
+    except Exception: return None
+    m = re.search(r"inet (100\.96\.\d+\.\d+)", out)
+    return m.group(1) if m else None
+
+
+PAIR_PAGE = """<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Main Thing</title>
+<style>body{font:16px -apple-system,system-ui,sans-serif;margin:0;min-height:100vh;display:grid;place-items:center;background:#fff;color:#111;padding:16px;box-sizing:border-box}
+@media(prefers-color-scheme:dark){body{background:#151515;color:#eee}input{background:#222;color:#eee}}
+.c{max-width:340px;text-align:center}.l{width:44px;height:44px;border-radius:50%;background:currentColor;margin:0 auto 18px;display:grid;place-items:center}.l b{color:#fff;mix-blend-mode:difference;font-size:20px}
+h1{font-size:22px;margin:0 0 8px}p{opacity:.65;line-height:1.5;margin:0 0 20px}
+input{font-size:28px;letter-spacing:.3em;text-align:center;width:200px;padding:10px;border:1px solid #8886;border-radius:12px}
+button{display:block;margin:16px auto 0;font-size:16px;padding:11px 24px;border-radius:999px;border:0;background:#111;color:#fff}
+@media(prefers-color-scheme:dark){button{background:#eee;color:#111}}#e{color:#d33;margin-top:12px;min-height:1em}</style>
+<div class=c><div class=l><b>1</b></div><h1>Pair this phone</h1><p>On your Mac, open Main Thing, press ⚙, then <b>Pair a phone</b>. Type the 6-digit code here.</p>
+<input id=c inputmode=numeric maxlength=6 autocomplete=one-time-code autofocus><button id=b>Pair</button><div id=e></div></div>
+<script>document.getElementById('b').onclick=function(){fetch('/pair',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code:document.getElementById('c').value})}).then(function(r){return r.json()}).then(function(d){if(d.ok)location.reload();else document.getElementById('e').textContent=d.error})};
+document.getElementById('c').onkeydown=function(e){if(e.key==='Enter')document.getElementById('b').click()};</script>"""
+
+
+def clean_msg(t):
+    """The words you typed: without the page's 'Thread:' / 'Answers:' / 'Note:' wrapping."""
+    t = re.sub(r"^Thread: [^\n]*\n", "", t)
+    t = re.sub(r"^Answers:\s*\n?", "", t)
+    t = re.sub(r"^Note: ", "", t, flags=re.M)
+    return t.strip()
+
+
+def sent_msgs():
+    """Your messages from every device, per thread (the newest 40), with when they arrived."""
+    out = {}
+    try:
+        with open(INBOX, "rb") as f:
+            f.seek(0, 2); n = f.tell(); f.seek(max(0, n - 400000)); lines = f.read().decode("utf-8", "ignore").splitlines()[(1 if n > 400000 else 0):]
+    except Exception: return out
+    for l in lines:
+        try: r = json.loads(l)
+        except Exception: continue
+        if not r.get("ts"): continue
+        m = re.match(r"Thread: .*\((\w[\w-]*)\)", r.get("text", ""))
+        out.setdefault(m.group(1) if m else "main", []).append({"ts": int(r["ts"] * 1e9), "at": r.get("at", "")[:5], "text": clean_msg(r.get("text", ""))[:3000]})
+    return {k: v[-40:] for k, v in out.items()}
+
+
+# Cerver is optional: everything works on this computer alone. Connecting adds your other computers and the phone over Cerver net.
 
 
 TYPES = {".html": "text/html; charset=utf-8", ".json": "application/json", ".css": "text/css", ".js": "application/javascript",
@@ -303,17 +385,72 @@ class H(http.server.BaseHTTPRequestHandler):
 
     def _json(s, code, obj): s._send(code, json.dumps(obj).encode(), "application/json")
 
+    def _own_origin(s):
+        port = s.server.server_address[1]; host = s.server.server_address[0]
+        ok = {"http://127.0.0.1:%d" % port, "http://localhost:%d" % port, "http://%s:%d" % (host, port)}
+        # on Cerver net the phone may use the computer's name (my-computer:7878): the page's own address
+        hh = s.headers.get("Host") or ""
+        if host != "127.0.0.1" and re.fullmatch(r"[a-z0-9-]+(\.cerver)?:%d" % port, hh): ok.add("http://" + hh)
+        return (s.headers.get("Origin") or "") in ok
+
+    # ---- the phone: the page also listens on this Mac's Cerver net address, and a device there
+    # must pair once with a 6-digit code shown on the Mac (Settings). Nothing else on the network gets in.
+    def _phone_ok(s):
+        ip = s.client_address[0]
+        if ip in ("127.0.0.1", "::1"): return True
+        p = s.path.split("?")[0]
+        if p == "/ping": s._json(200, {"mainthing": True}); return False  # lets the Cerver phone app find this page
+        if p == "/pair" and s.command == "POST": s._pair(); return False
+        tok = _phone_tokens()
+        ck = dict(x.strip().split("=", 1) for x in (s.headers.get("Cookie") or "").split(";") if "=" in x)
+        if ck.get("mt") and ck["mt"] in tok: return True
+        if s.command == "GET" and p in ("/", "/steer"): s._send(200, PAIR_PAGE.encode(), "text/html; charset=utf-8")
+        else: s._json(401, {"error": "pair this device first"})
+        return False
+
+    def _pair(s):
+        n = int(s.headers.get("Content-Length") or 0)
+        try: code = str(json.loads(s.rfile.read(min(n, 1000)) or b"{}").get("code", "")).strip()
+        except Exception: code = ""
+        P = _PAIR
+        if P["tries"] >= 5 or not P["code"] or time.time() > P["exp"]:
+            return s._json(400, {"error": "No code waiting. On your Mac open Main Thing → ⚙ → Pair a phone."})
+        if code != P["code"]:
+            P["tries"] += 1; return s._json(400, {"error": "Wrong code."})
+        import secrets
+        t = secrets.token_urlsafe(32); P.update(code=None)
+        toks = _phone_tokens(); toks[t] = {"at": time.time(), "ua": (s.headers.get("User-Agent") or "")[:120]}
+        fd = os.open(PHONES, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f: json.dump(toks, f)
+        s.send_response(200); s.send_header("Content-Type", "application/json")
+        s.send_header("Set-Cookie", "mt=%s; Max-Age=31536000; Path=/; HttpOnly; SameSite=Strict" % t); s.end_headers()
+        s.wfile.write(b'{"ok": true}')
+
     def do_POST(s):
+        if not s._phone_ok(): return
+        return s._post()
+
+    def _post(s):
+        if s.path == "/pair/new":
+            if s.client_address[0] not in ("127.0.0.1", "::1") or not s._own_origin(): return s._json(403, {"error": "only on this Mac"})
+            import secrets
+            _PAIR.update(code="%06d" % secrets.randbelow(10**6), exp=time.time() + 600, tries=0)
+            na = net_address()
+            return s._json(200, {"code": _PAIR["code"], "url": ("http://%s:%d/" % (na, PORT)) if na else None,
+                                 "phones": len(_phone_tokens())})
+        if s.path == "/pair/forget":
+            if s.client_address[0] not in ("127.0.0.1", "::1") or not s._own_origin(): return s._json(403, {"error": "only on this Mac"})
+            fd = os.open(PHONES, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f: json.dump({}, f)
+            return s._json(200, {"ok": True})
         if s.path == "/cerver/disconnect":
-            port = s.server.server_address[1]
-            if (s.headers.get("Origin") or "") not in ("http://127.0.0.1:%d" % port, "http://localhost:%d" % port): return s._json(403, {"error": "not allowed"})
+            if not s._own_origin(): return s._json(403, {"error": "not allowed"})
             c = _cerver_load(); [c.pop(k, None) for k in ("token", "refresh", "at")]; _cerver_save(c)
+            _STATUS["v"] = None
             return s._json(200, {"ok": True})
         if s.path in ("/codex", "/agent"):
             # only this page may start Codex: other sites in the browser can't (Origin check + JSON-only, which forces a preflight we never answer)
-            origin = s.headers.get("Origin") or ""
-            port = s.server.server_address[1]
-            if origin not in ("http://127.0.0.1:%d" % port, "http://localhost:%d" % port) or (s.headers.get("Content-Type") or "").split(";")[0] != "application/json":
+            if not s._own_origin() or (s.headers.get("Content-Type") or "").split(";")[0] != "application/json":
                 return s._json(403, {"error": "not allowed from this origin"})
             n = int(s.headers.get("Content-Length") or 0)
             try: b = json.loads(s.rfile.read(min(n, 200000)) or b"{}")
@@ -326,6 +463,23 @@ class H(http.server.BaseHTTPRequestHandler):
             if sid and not re.fullmatch(tool + r":[\w.-]+", str(sid)): return s._json(400, {"error": "bad session id"})
             r = agent_send(tool, text, sid, b.get("cwd"))
             return s._json(400 if "error" in r else 200, r)
+        if s.path == "/tournament":  # Think as a tournament: N agents answer, judges pick until one is left
+            if not s._own_origin() or (s.headers.get("Content-Type") or "").split(";")[0] != "application/json":
+                return s._json(403, {"error": "not allowed from this origin"})
+            n = int(s.headers.get("Content-Length") or 0)
+            try: b = json.loads(s.rfile.read(min(n, 200000)) or b"{}")
+            except Exception: return s._json(400, {"error": "bad json"})
+            q = str(b.get("q") or "").strip()
+            if not q: return s._json(400, {"error": "empty question"})
+            import tournament
+            th = str(b.get("thread") or "main")[:40]
+            cx = str(b.get("ctx") or "")[:6000]
+            cw = b.get("cwd") or None  # the project the agents copy: set by whoever starts the run (the page passes the thread's folder)
+            try: tid = (tournament.start_team(HOME, q[:20000], int(b.get("parts") or 2), int(b.get("tries") or 1), th, cx, cw) if b.get("kind") == "team"
+                        else tournament.start_flow(HOME, b["kind"], q[:20000], int(b.get("n") or 4), th, cx, cw) if b.get("kind") in tournament.FLOWS
+                        else tournament.start(HOME, q[:20000], int(b.get("n") or 8), th, cx, cw))
+            except ValueError as e: return s._json(400, {"error": str(e)})
+            return s._json(200, {"ok": True, "id": tid})
         if s.path == "/upload":  # an image dropped or pasted on the page; Claude opens it from the saved path
             ct = (s.headers.get("Content-Type") or "").split(";")[0].strip()
             n = int(s.headers.get("Content-Length") or 0)
@@ -343,16 +497,22 @@ class H(http.server.BaseHTTPRequestHandler):
         except Exception: return s._json(400, {"error": "bad json"})
         text = (d.get("text") or "").strip()
         if not text: return s._json(400, {"error": "empty"})
-        rec = {"at": time.strftime("%H:%M:%S"), "page": d.get("page", "steer"), "text": text[:20000]}
+        rec = {"at": time.strftime("%H:%M:%S"), "ts": time.time(), "page": d.get("page", "steer"), "text": text[:20000]}
         with open(INBOX, "a") as f: f.write(json.dumps(rec) + "\n")
         return s._json(200, {"ok": True})
 
     def do_GET(s):
+        if not s._phone_ok(): return
+        return s._get()
+
+    def _get(s):
         p = s.path.split("?")[0]
         if p in ("/", "/steer", "/questions.html", "/steer.html"):
             return s._send(200, open(os.path.join(HERE, "steer.html"), "rb").read(), TYPES[".html"])
         if p == "/claude-out.json":
-            try: return s._send(200, open(OUT, "rb").read(), TYPES[".json"])
+            try:
+                d = json.load(open(OUT)); d["sent"] = sent_msgs()
+                return s._send(200, json.dumps(d).encode(), TYPES[".json"])
             except FileNotFoundError: return s._json(200, {"v": 0, "reply": "", "questions": []})
         if p == "/cerver/connect":
             try: u = cerver_connect_url(s.server.server_address[1])
@@ -378,6 +538,10 @@ class H(http.server.BaseHTTPRequestHandler):
             q = urllib.parse.parse_qs(s.path.partition("?")[2]).get("project", [None])[0]
             try: return s._json(200, activity(q))
             except Exception as e: return s._json(500, {"error": str(e)})
+        if p == "/tournaments":
+            import tournament, urllib.parse
+            th = urllib.parse.parse_qs(s.path.partition("?")[2]).get("thread", [None])[0]
+            return s._json(200, {"tournaments": tournament.listing(HOME, th)})
         if p == "/health": return s._json(200, {"ok": True, "home": HOME, "page": os.path.getmtime(os.path.join(HERE, "steer.html"))})
         f = os.path.realpath(os.path.join(HOME, p.lstrip("/")))  # extra files Claude drops next to the reply (images)
         if f.startswith(os.path.realpath(HOME) + os.sep) and os.path.isfile(f) and os.path.splitext(f)[1] in TYPES and not f.endswith(".jsonl"):
@@ -388,4 +552,12 @@ class H(http.server.BaseHTTPRequestHandler):
 if __name__ == "__main__":
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", PORT), H)
     print(f"steer on http://127.0.0.1:{PORT}  (data: {HOME})", flush=True)
+    na = os.environ.get("STEER_NO_NET") is None and net_address()
+    if na:  # also on Cerver net, for your phone (paired devices only)
+        import threading
+        try:
+            net = http.server.ThreadingHTTPServer((na, PORT), H)
+            threading.Thread(target=net.serve_forever, daemon=True).start()
+            print(f"  and on Cerver net: http://{na}:{PORT}  (pair a phone from ⚙ on the Mac)", flush=True)
+        except OSError as e: print(f"  Cerver net: {e}", flush=True)
     srv.serve_forever()

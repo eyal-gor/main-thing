@@ -1,6 +1,6 @@
 # Main Thing
 
-A local page for steering Claude Code. It keeps you on the one thing that matters.
+A local page for steering Claude Code and Codex. It keeps you on the one thing that matters.
 
 Claude puts its reply and its questions on the page. You pick, rate 1–5, rule out, add notes or drop images, then press Send. Your answer lands straight in the Claude session that is watching.
 
@@ -12,8 +12,21 @@ Claude puts its reply and its questions on the page. You pick, rate 1–5, rule 
 - **Questions as option cards**, with labelled fields or a picture. Open any picture big.
 - **What Claude is doing, live**, read from Claude Code's own session log on your machine.
 - **Keep sending while Claude works.** Answers are saved in your browser until they are sent.
+- **Sessions:** your Claude Code and Codex sessions in one list. Start or continue either from the page.
+- **Think:** run many agents on one job and watch it live.
+  - **Team** (the grid): a manager splits the job into parts (columns), several agents compete on each part (rows), a pick keeps the right answers per part, a blind-spot check looks for what nobody covered, and a merge writes one answer.
+  - **Tournament:** every agent answers the same question; a judge keeps the better of two until one wins.
+  - Each agent can get its own copy of a project folder to read and edit; your real files are not touched. Runs on this computer, on your own Claude and Codex logins, up to 16 agents.
+- **Your phone (with Cerver):** pair it once with a 6-digit code and open the page over Cerver net.
 
-Everything runs on `127.0.0.1`. Nothing leaves your computer. Python 3 standard library only, no install.
+Python 3 standard library only, no install. Works on its own computer with no account. [Cerver](https://cerver.ai) is optional: connect it to see your other computers and to open the page from your phone.
+
+## What leaves your computer
+
+- The page and all its data (`~/.steer`: replies, your answers, uploads, runs) stay on your computer.
+- **Cerver, only if you connect it:** signing in (OAuth), and reading your list of computers. The sign-in token is stored in `~/.steer/cerver-connection` (readable only by you). No messages, files or answers are sent to Cerver.
+- **Claude and Codex:** the agents you start send their prompts to Anthropic or OpenAI, under your own login, as they always do.
+- The page listens on `127.0.0.1`, plus your Cerver net address when it is up. A device on Cerver net gets in only after pairing with a code shown on your computer.
 
 ## Use
 
@@ -27,7 +40,7 @@ steer test             # smoke test (needs Playwright: npm i playwright, or set 
 steer stop
 ```
 
-Data lives in `~/.steer`. Set the port with `STEER_PORT` (default 7878).
+Data lives in `~/.steer`. Set the port with `STEER_PORT` (default 7878). `STEER_NO_NET=1` keeps the page off Cerver net.
 
 ## Reply format
 

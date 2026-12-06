@@ -88,7 +88,7 @@ def main():
     prev = th.get('cur') or {}
     hist = cur.get('history', [])
     if prev.get('reply'):
-        hist.insert(0, {'at': prev.get('at', ''), 'you': prev.get('you', ''), 'reply': prev['reply'], 'thread': thread})
+        hist.insert(0, {'at': prev.get('at', ''), 'you': prev.get('you', ''), 'reply': prev['reply'], 'thread': thread, 'v': prev.get('v')})
     if 'questions' in new:
         qs = new['questions']
     elif new.get('keep_questions'):
