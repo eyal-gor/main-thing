@@ -15,7 +15,7 @@ main: {"t": "the one main thing", "next": "next step", "why": "why it matters"}.
 Each question may carry "main": 0 to mark it a side thing (folded away under "Side things"). Default is main.
 
 Question shape (both work):
-  {"id","t","why", "multi"?:1, "rate"?:0 to turn rating off,
+  {"id","t","why", "multi"?:1, "rate"?: 0 off · 1 on · ["5 words, low→high"] (default: on for 3+ options),
    "o":[ ["Label","desc",recommended?,"<optional picture html>"],             # legacy
          {"label","desc","rec":true,"fields":[["Pain","…"],["Price","…"]],     # structured, preferred
           "pic":"<optional html>","picFixed":false} ]}
