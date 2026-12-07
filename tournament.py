@@ -71,19 +71,115 @@ def _run(tool, prompt, cwd, secs, ctx="", work=None):
     text = (open(out).read() if tool == "codex" and os.path.exists(out) else p.stdout or "").strip()
     if p.returncode != 0 or not text:
         tail = [l for l in (p.stderr or p.stdout or "").splitlines() if l.strip()][-2:]
-        return None, (" · ".join(tail) or "no answer")[:300]
+        err = (" · ".join(tail) or "no answer")[:300]
+        if tool == "codex" and "usage limit" in err.lower():  # Codex is out for now: Claude takes the turn
+            text, e2 = _run("claude", prompt, cwd, secs, "", work)
+            return (text and "(Codex hit its usage limit; Claude did this one.)\n\n" + text), e2
+        return None, err
     return text, None
 
 
 def clone(src, dst):
     """The agent's own copy of the project folder: an APFS clone, so it takes seconds and shares disk with the original."""
     os.makedirs(os.path.dirname(dst), exist_ok=True)
+    if os.path.exists(dst): shutil.rmtree(dst)  # a leftover copy (a re-run): cp would nest the new one inside it
     r = subprocess.run(["cp", "-cR", src, dst], capture_output=True, text=True)
     if r.returncode != 0: raise RuntimeError("couldn't copy %s: %s" % (src, (r.stderr or "")[:200]))
     return dst
 
 
+SKIP = {".git", "node_modules", ".DS_Store", "__pycache__", ".venv", "venv", "dist", "build", ".next"}
+
+
+def changes(base, copy, max_bytes=60000):
+    """What an agent changed in its copy, compared with the snapshot taken when the run started.
+    Returns {"files": [{"path", "kind": added|changed|removed}], "diff": unified diff text (cut at max_bytes)}."""
+    import difflib, filecmp
+    files = []
+    def walk(rel):
+        a, b = os.path.join(base, rel), os.path.join(copy, rel)
+        na = set(os.listdir(a)) if os.path.isdir(a) else set()
+        nb = set(os.listdir(b)) if os.path.isdir(b) else set()
+        for n in sorted((na | nb) - SKIP):
+            r = os.path.join(rel, n) if rel else n
+            pa, pb = os.path.join(base, r), os.path.join(copy, r)
+            if os.path.isdir(pa) or os.path.isdir(pb):
+                if os.path.islink(pa) or os.path.islink(pb): continue
+                walk(r); continue
+            if not os.path.exists(pa): files.append({"path": r, "kind": "added"})
+            elif not os.path.exists(pb): files.append({"path": r, "kind": "removed"})
+            elif not filecmp.cmp(pa, pb, shallow=False): files.append({"path": r, "kind": "changed"})
+    walk("")
+    out, size = [], 0
+    for f in files:
+        def lines(p):
+            try: return open(p, encoding="utf-8").read().splitlines(keepends=True) if os.path.exists(p) else []
+            except Exception: return ["(binary file)\n"]
+        d = "".join(difflib.unified_diff(lines(os.path.join(base, f["path"])), lines(os.path.join(copy, f["path"])), "a/" + f["path"], "b/" + f["path"]))
+        if size + len(d) > max_bytes: out.append("… (%s and more: diff cut here)\n" % f["path"]); break
+        out.append(d); size += len(d)
+    return {"files": files, "diff": "".join(out)}
+
+
+def apply(home, rid):
+    """Copy the run's final changes into the real project. A file is only written if the project still has it exactly
+    as it was when the run started; anything you changed since is left alone and reported."""
+    import filecmp
+    s = json.load(open(os.path.join(home, "tournaments", rid + ".json")))
+    res, base, proj = s.get("result") or {}, s.get("base"), s.get("project")
+    if not (res.get("copy") and base and proj): raise ValueError("this run has no changes to apply")
+    if s.get("applied"): raise ValueError("already applied")
+    done, skipped = [], []
+    for f in res.get("files", []):
+        r = f["path"]; src, was, dst = os.path.join(res["copy"], r), os.path.join(base, r), os.path.join(proj, r)
+        same = (not os.path.exists(was) and not os.path.exists(dst)) or (os.path.exists(was) and os.path.exists(dst) and filecmp.cmp(was, dst, shallow=False))
+        if not same: skipped.append(r); continue
+        if f["kind"] == "removed":
+            if os.path.exists(dst): os.remove(dst)
+        else:
+            os.makedirs(os.path.dirname(dst) or proj, exist_ok=True); shutil.copy2(src, dst)
+        done.append(r)
+    s["applied"] = {"at": time.time(), "files": done, "skipped": skipped}
+    with _LOCK:
+        tmp = os.path.join(home, "tournaments", rid + ".tmp"); json.dump(s, open(tmp, "w")); os.replace(tmp, os.path.join(home, "tournaments", rid + ".json"))
+    return s["applied"]
+
+
+MERGE_CODE = """
+
+You are also merging CODE. Your own copy of the project is at {w} (a clean copy, as it was when the run started).
+Each agent changed its own copy; their changes are below as diffs. Build ONE combined change in your copy:
+take the picked approach for each part, apply it, resolve conflicts, leave out scratch or helper files the agents made,
+then check it works (run the project's tests or a quick check if there is one). In your answer, list the files you
+changed and how you checked them.
+
+{diffs}"""
+
+
+def diffs_text(players, limit=90000):
+    out, size = [], 0
+    for p in players:
+        ch = p.get("changes") or {}
+        if not ch.get("files"): continue
+        d = "=== %s's changes ===\n%s" % (p.get("name") or p.get("label") or p.get("tool"), ch["diff"])
+        if size + len(d) > limit: out.append("(more diffs left out: too long)"); break
+        out.append(d); size += len(d)
+    return "\n\n".join(out) or "(no agent changed any files)"
+
+
 class Tournament:
+    only = None   # "claude" or "codex": every agent in the run uses that one. None mixes both.
+
+    def T(self, tool):
+        return self.only or tool
+
+    def use(self, mix):
+        """Pick which tools the run uses: mix (default), claude, or codex."""
+        self.only = mix if mix in ("claude", "codex") else None
+        self.s["mix"] = self.only or "mix"
+        for p in self.s.get("players", []): p["tool"] = self.T(p["tool"])
+        return self
+
     def __init__(self, home, q, n, thread, ctx="", project=None):
         self.ctx = ctx; self.project = project
         self.dir = os.path.join(home, "tournaments")
@@ -106,9 +202,59 @@ class Tournament:
             tmp = os.path.join(self.dir, self.id + ".tmp")
             json.dump(self.s, open(tmp, "w")); os.replace(tmp, os.path.join(self.dir, self.id + ".json"))
 
-    def start(self):
-        threading.Thread(target=self._main, daemon=True).start()
+    def snapshot(self):
+        """A copy of the project as it is when the run starts: what every agent's changes are compared against."""
+        if self.project and not self.s.get("base"):
+            self.s["base"] = clone(self.project, os.path.join(self.dir, self.id, "base", os.path.basename(self.project.rstrip("/")))); self.save()
+
+    def report(self, p):
+        """After an agent finishes: what it changed in its copy."""
+        if p.get("copy") and self.s.get("base"):
+            try: p["changes"] = changes(self.s["base"], p["copy"])
+            except Exception as e: p["changes"] = {"files": [], "diff": "", "error": str(e)[:200]}
+
+    def result(self, copy):
+        """The run's final copy: its changes are what Apply writes into the project."""
+        if copy and self.s.get("base"):
+            ch = changes(self.s["base"], copy); self.s["result"] = {"copy": copy, "files": ch["files"], "diff": ch["diff"]}; self.save()
+
+    def start(self, auto=False):
+        """auto: first find the folder the task is about (inside the allowed folders), then copy it."""
+        if not auto:
+            self.snapshot(); threading.Thread(target=self._main, daemon=True).start(); return self.id
+        self.s["picking"] = True; self.save()
+        def go():
+            try: self.pick_folder()
+            except Exception as e: self.s["folder_why"] = "couldn't pick a folder (%s); kept %s" % (str(e)[:100], self.project or "none")
+            self.s["picking"] = False; self.s["project"] = self.project; self.save()
+            self.snapshot(); self._main()
+        threading.Thread(target=go, daemon=True).start()
         return self.id
+
+    def pick_folder(self):
+        """One quick read-only agent looks through the allowed folders and names the one this task's code lives in."""
+        roots = allowed_roots()
+        if not roots: return
+        hint = ("The conversation this came from was in %s, but the task may be about another project." % self.project) if self.project else ""
+        prompt = (CTX.format(c=self.ctx) if self.ctx else "") + PICK.format(q=self.s["q"][:4000], roots="\n".join(roots), hint=hint)
+        # read-only: it may look in the allowed folders but has no tool that writes or runs anything
+        args = [_exe("claude"), "-p", "--no-session-persistence", "--allowedTools", "Read", "Grep", "Glob", "LS",
+                "--disallowedTools", "Edit", "Write", "Bash", "NotebookEdit", "WebFetch", "WebSearch"]
+        for rt in roots[1:]: args += ["--add-dir", rt]
+        try:
+            p = subprocess.run(args + ["--", prompt], cwd=roots[0], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=PICK_SECS)
+            text, err = (p.stdout or "").strip(), ((p.stderr or "").strip()[-200:] or None)
+        except subprocess.TimeoutExpired:
+            text, err = None, "took longer than %d s" % PICK_SECS
+        m = re.search(r"FOLDER:\s*(\S+)", text or "")
+        why = re.search(r"WHY:\s*(.+)", text or "")
+        if not m: self.s["folder_why"] = "couldn't pick a folder (%s); kept %s" % (err or "no answer", self.project or "none"); return
+        f = m.group(1).strip().rstrip(".")
+        if f.lower() == "none": self.project = None; self.s["folder_why"] = (why.group(1).strip() if why else "no code folder needed")[:200]; return
+        r = os.path.realpath(os.path.expanduser(f))
+        if not os.path.isdir(r) or not any(r != rt and r.startswith(rt + os.sep) for rt in roots):
+            self.s["folder_why"] = "the picked folder %s isn't inside the allowed folders; kept %s" % (f, self.project or "none"); return
+        self.project = r; self.s["folder_why"] = (why.group(1).strip() if why else "")[:200]
 
     def _copy(self, p, d):
         if not self.project: return None
@@ -123,7 +269,7 @@ class Tournament:
             w = self._copy(p, d)
             text, err = _run(p["tool"], ANSWER.format(n=self.s["n"], q=self.s["q"]), d, ANSWER_SECS, self.ctx, w)
         p.update(state="done" if text else "failed", answer=text, error=err, secs=round(time.time() - t0))
-        self.save()
+        self.report(p); self.save()
 
     def _judge(self, r, k, a, b):
         try: self._judge1(r, k, a, b)
@@ -138,7 +284,7 @@ class Tournament:
         x, y = (B, A) if swap else (A, B)
         with self.sem:
             m["state"] = "judging"; self.save()
-            text, err = _run("claude", JUDGE.format(q=self.s["q"], a=x["answer"], b=y["answer"]),
+            text, err = _run(self.T("claude"), JUDGE.format(q=self.s["q"], a=x["answer"], b=y["answer"]),
                              os.path.join(self.dir, self.id, "r%dm%d" % (r, k)), JUDGE_SECS, self.ctx)
         pick = re.search(r"WINNER:\s*([AB])", text or "")
         why = re.search(r"WHY:\s*(.+)", text or "")
@@ -174,11 +320,35 @@ class Tournament:
                         t = threading.Thread(target=self._judge, args=(r, k, a, b), daemon=True); t.start(); judges.append(t); busy = True
                 final = self.s["rounds"][-1][0]
                 if final["state"] in ("done", "out"):
+                    if final.get("winner") is not None: self.result(self.s["players"][final["winner"]].get("copy"))
                     self.s.update(status="done" if final["state"] == "done" else "failed", winner=final.get("winner"), ended=time.time())
                     self.save(); return
                 time.sleep(1)
         except Exception as e:
             self.s.update(status="failed", error=str(e)[:300]); self.save()
+
+
+PICK_SECS = 120
+PICK = """Find the project folder this task is about. Look only; change nothing.
+
+Task: {q}
+
+{hint}
+
+Allowed folders (the answer must be a project folder inside one of these):
+{roots}
+
+List and search the allowed folders (folder names, README or PLAN files, and grep for words from the task) until you find the project whose code the task is about. If the task needs no code at all, answer none.
+
+Reply with exactly two lines:
+FOLDER: <absolute path of the project folder, or none>
+WHY: <one short sentence>"""
+
+
+def allowed_roots():
+    """Folders Think may pick a project from: STEER_FOLDERS (colon-separated), else ~/Code."""
+    raw = os.environ.get("STEER_FOLDERS") or os.path.expanduser("~/Code")
+    return [os.path.realpath(os.path.expanduser(x)) for x in raw.split(":") if x.strip() and os.path.isdir(os.path.expanduser(x))]
 
 
 def _project(cwd):
@@ -189,9 +359,9 @@ def _project(cwd):
     return p
 
 
-def start(home, q, n, thread, ctx="", cwd=None):
+def start(home, q, n, thread, ctx="", cwd=None, mix=None, auto=False):
     if n not in SIZES: raise ValueError("size must be one of %s" % (SIZES,))
-    return Tournament(home, q, n, thread, ctx, _project(cwd)).start()
+    return Tournament(home, q, n, thread, ctx, _project(cwd)).use(mix).start(auto)
 
 
 def listing(home, thread=None, limit=6):
@@ -226,7 +396,9 @@ The whole task:
 Your part: {title}
 {task}
 
-Do only your part, well. Be concrete, with facts and numbers where they matter. At most 300 words. Plain text, no preamble."""
+Do only your part, well. Be concrete, with facts and numbers where they matter. If you're in a copy of the project, make
+the change there, don't leave scratch files behind, and end with the files you changed and how you checked them.
+At most 300 words. Plain text, no preamble."""
 
 MERGE = """You are the manager. Your agents each worked one part of this task; some parts were done by more than one agent.
 Combine their work into one answer to the whole task. Where agents disagree, say which view you take and why.
@@ -280,7 +452,7 @@ class Team(Tournament):
     def _main(self):
         try:
             S = self.s; P = S["parts_n"]
-            text, err = _run("claude", PLAN.format(p=P, q=S["q"]) + (("\n\nThe project is at %s; look at it before you split." % self.project) if self.project else ""),
+            text, err = _run(self.T("claude"), PLAN.format(p=P, q=S["q"]) + (("\n\nThe project is at %s; look at it before you split." % self.project) if self.project else ""),
                              os.path.join(self.dir, self.id, "plan"), JUDGE_SECS, self.ctx)
             m = re.search(r"\[.*\]", text or "", re.S)
             try: parts = [x for x in json.loads(m.group(0)) if isinstance(x, dict)][:P] if m else []
@@ -292,7 +464,7 @@ class Team(Tournament):
             for k, x in enumerate(parts):
                 ws = []
                 for j in range(S["tries"]):
-                    S["players"].append({"i": i, "tool": ["claude", "codex"][(k + j) % 2], "part": k, "state": "waiting", "answer": None, "error": None, "secs": None})
+                    S["players"].append({"i": i, "tool": self.T(["claude", "codex"][(k + j) % 2]), "part": k, "state": "waiting", "answer": None, "error": None, "secs": None})
                     ws.append(i); i += 1
                 S["parts"].append({"title": str(x.get("title", "Part %d" % (k + 1)))[:60], "task": str(x.get("task", ""))[:600], "workers": ws})
             S["n"] = len(S["players"]); self.save()
@@ -301,6 +473,12 @@ class Team(Tournament):
             # a part done by more than one agent is settled by its own summary first; the merge reads one result per part
             cols = [threading.Thread(target=self._column, args=(k, [ts[i] for i in pt["workers"]]), daemon=True) for k, pt in enumerate(S["parts"])]
             [t.start() for t in cols]; [t.join() for t in cols]
+            self._merge_all()
+        except Exception as e:
+            self.s.update(status="failed", error=str(e)[:300]); self.save()
+
+    def _merge_all(self):
+            S = self.s
             res = [(k, pt) for k, pt in enumerate(S["parts"]) if pt.get("result")]
             if not res:
                 S["merge"].update(state="failed", error="no agent finished"); S["status"] = "failed"; self.save(); return
@@ -308,15 +486,20 @@ class Team(Tournament):
             # blind spots: one agent reads all the picked parts and looks for what nobody covered
             B = S.setdefault("blind", {"state": "running"}); self.save()
             with self.sem:
-                text, err = _run("codex", BLIND.format(q=S["q"], work=work), os.path.join(self.dir, self.id, "blind"), ANSWER_SECS, self.ctx)
+                text, err = _run(self.T("codex"), BLIND.format(q=S["q"], work=work), os.path.join(self.dir, self.id, "blind"), ANSWER_SECS, self.ctx)
             B.update(state="done" if text else "failed", answer=text, error=err); self.save()
             if text: work += "\n\n=== Blind spots (what the parts missed) ===\n" + text
             S["merge"]["state"] = "running"; self.save()
-            text, err = _run("claude", MERGE.format(q=S["q"], work=work), os.path.join(self.dir, self.id, "merge"), ANSWER_SECS, self.ctx)
+            md = os.path.join(self.dir, self.id, "merge"); mw = self._copy(S["merge"], md)
+            prompt = MERGE.format(q=S["q"], work=work)
+            if mw: prompt += MERGE_CODE.format(w=mw, diffs=diffs_text([p for p in S["players"] if p["state"] == "done"]))
+            # with code to merge, Codex merges: its sandbox lets it run the tests; headless Claude can only edit
+            mt = self.T("codex" if mw else "claude")
+            text, err = _run(mt, prompt, md, ANSWER_SECS + 300, self.ctx, mw)
+            S["merge"]["tool"] = mt
             S["merge"].update(state="done" if text else "failed", answer=text, error=err)
+            if text: self.result(mw)
             S.update(status="done" if text else "failed", ended=time.time()); self.save()
-        except Exception as e:
-            self.s.update(status="failed", error=str(e)[:300]); self.save()
 
     def _column(self, k, threads):
         [t.join() for t in threads]
@@ -327,7 +510,7 @@ class Team(Tournament):
         pt["sum"] = "running"; self.save()
         work = "\n\n".join("=== Agent %d (%s) ===\n%s" % (j + 1, p["tool"], p["answer"]) for j, p in enumerate(done))
         with self.sem:
-            text, err = _run("claude", SUMMARY.format(q=self.s["q"], title=pt["title"], task=pt["task"], work=work),
+            text, err = _run(self.T("claude"), SUMMARY.format(q=self.s["q"], title=pt["title"], task=pt["task"], work=work),
                              os.path.join(self.dir, self.id, "s%d" % k), JUDGE_SECS, self.ctx)
         pt.update(sum="done" if text else "failed", summary=text, sum_error=err, result=text or done[0]["answer"]); self.save()
 
@@ -338,13 +521,14 @@ class Team(Tournament):
             d = os.path.join(self.dir, self.id, "w%d" % p["i"])
             w = self._copy(p, d)
             text, err = _run(p["tool"], WORK.format(q=self.s["q"], title=part["title"], task=part["task"]), d, ANSWER_SECS, self.ctx, w)
-        p.update(state="done" if text else "failed", answer=text, error=err, secs=round(time.time() - t0)); self.save()
+        p.update(state="done" if text else "failed", answer=text, error=err, secs=round(time.time() - t0), name="%s on %s" % (p["tool"].title(), part["title"]))
+        self.report(p); self.save()
 
 
-def start_team(home, q, parts, tries, thread, ctx="", cwd=None):
+def start_team(home, q, parts, tries, thread, ctx="", cwd=None, mix=None, auto=False):
     if not (1 <= parts <= 10 and 1 <= tries <= 10) or parts * tries < 2: raise ValueError("pick at least 2 agents")
     if parts * tries > MAX_TEAM: raise ValueError("more than %d agents needs the Mac mini or cloud computers, which isn't built yet" % MAX_TEAM)
-    return Team(home, q, parts, tries, thread, ctx, _project(cwd)).start()
+    return Team(home, q, parts, tries, thread, ctx, _project(cwd)).use(mix).start(auto)
 
 
 # ---------- Flows: Funnel, Map, Critic loop. One shape for all three, so the page draws them the same way ----------
@@ -475,6 +659,7 @@ class Flow(Tournament):
         self.save()
 
     def stage(self, key, title, nodes):
+        for nd in nodes: nd["tool"] = self.T(nd["tool"])
         st = {"key": key, "title": title, "nodes": nodes}; self.s["stages"].append(st); self.save(); return st
 
     def step(self, nd, prompt, name, secs=ANSWER_SECS, work=None, copy=False):
@@ -490,7 +675,8 @@ class Flow(Tournament):
             if copy: work = self._copy(nd, d)
             if not work: prompt += "\n\nThere is no project folder: answer in text only, don't create files."
             text, err = _run(nd["tool"], prompt, d, secs, self.ctx, work)
-        nd.update(state="done" if text else "failed", answer=text, error=err, secs=round(time.time() - t0)); self.save()
+        nd.update(state="done" if text else "failed", answer=text, error=err, secs=round(time.time() - t0))
+        self.report(nd); self.save()
         return text
 
     def many(self, jobs):
@@ -535,12 +721,12 @@ class Funnel(Flow):
         if not built: return self.finish(None)
         jd = self.stage("judge", "Judge", [_node("judge", "claude")])["nodes"][0]
         if len(built) == 1:
-            jd.update(state="done", answer="Only one build finished; it wins."); built[0]["won"] = True; return self.finish(built[0]["answer"], jd["answer"])
+            jd.update(state="done", answer="Only one build finished; it wins."); built[0]["won"] = True; self.result(built[0].get("copy")); return self.finish(built[0]["answer"], jd["answer"])
         swap = random.random() < 0.5; x, y = (built[1], built[0]) if swap else (built[0], built[1])
         text = self.step(jd, FINAL_PICK.format(q=q, a=x["answer"], b=y["answer"]), "judge", JUDGE_SECS)
         pick = re.search(r"WINNER:\s*([AB])", text or ""); why = re.search(r"WHY:\s*(.+)", text or "")
         w = (x if pick.group(1) == "A" else y) if pick else built[0]
-        w["won"] = True; self.finish(w["answer"], (why.group(1).strip() if why else "judge gave no verdict; the first build went on")[:300])
+        w["won"] = True; self.result(w.get("copy")); self.finish(w["answer"], (why.group(1).strip() if why else "judge gave no verdict; the first build went on")[:300])
 
 
 class Map(Flow):
@@ -562,7 +748,12 @@ class Map(Flow):
         if not got: return self.finish(None)
         g = self.stage("gather", "Gather", [_node("gather", "claude")])["nodes"][0]
         work = "\n\n".join("=== %s ===\n%s" % (nd["label"], nd["answer"]) for nd in got)
-        self.finish(self.step(g, GATHER.format(q=q, work=work), "gather"))
+        prompt = GATHER.format(q=q, work=work)
+        gw = self._copy(g, os.path.join(self.dir, self.id, "gather")) if self.project else None
+        if gw: prompt += MERGE_CODE.format(w=gw, diffs=diffs_text(got)); g["tool"] = self.T("codex")
+        text = self.step(g, prompt, "gather", ANSWER_SECS + 300, work=gw)
+        if text: self.result(gw)
+        self.finish(text)
 
 
 class Critic(Flow):
@@ -585,13 +776,28 @@ class Critic(Flow):
             f = self.stage("f%d" % r, "Fix %d" % r, [_node("fix %d" % r, "claude")])["nodes"][0]
             nxt = self.step(f, REVISE.format(q=q, work=cur, crit=crit), "f%d" % r, work=work)
             if nxt: cur = nxt
-        self.finish(cur)
+        self.result(work); self.finish(cur)
 
 
 FLOWS = {"funnel": (Funnel, (4, 8)), "map": (Map, (4, 8, 16)), "critic": (Critic, (2, 3, 4))}
 
 
-def start_flow(home, kind, q, n, thread, ctx="", cwd=None):
+def start_flow(home, kind, q, n, thread, ctx="", cwd=None, mix=None, auto=False):
     cls, sizes = FLOWS[kind]
     if n not in sizes: raise ValueError("size must be one of %s" % (sizes,))
-    return cls(home, q, n, thread, ctx, _project(cwd)).start()
+    return cls(home, q, n, thread, ctx, _project(cwd)).use(mix).start(auto)
+
+
+def remerge(home, rid):
+    """Run a Team's blind-spot check and merge again (after Codex ran out, say), on the work its agents already did."""
+    s = json.load(open(os.path.join(home, "tournaments", rid + ".json")))
+    if s.get("kind") != "team": raise ValueError("only Team runs")
+    t = Team.__new__(Team)
+    t.s, t.id, t.dir, t.ctx, t.project = s, rid, os.path.join(home, "tournaments"), "", s.get("project")
+    t.sem = threading.Semaphore(AT_ONCE)
+    s.update(status="running", merge={"state": "waiting", "answer": None, "error": None}); s.pop("blind", None); s.pop("result", None); t.save()
+    def go():
+        try: t._merge_all()
+        except Exception as e: s.update(status="failed", error=str(e)[:300]); t.save()
+    threading.Thread(target=go, daemon=True).start()
+    return rid

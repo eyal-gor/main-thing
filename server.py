@@ -354,22 +354,64 @@ def clean_msg(t):
     return t.strip()
 
 
-def sent_msgs():
-    """Your messages from every device, per thread (the newest 40), with when they arrived."""
-    out = {}
+def inbox_tail():
+    """The newest inbox records, each with its number n and thread. The server numbers every message as it
+    arrives (n), so every device sees the same order. Older records without n are numbered by their time in ms,
+    which keeps them below every numbered one written after them."""
     try:
         with open(INBOX, "rb") as f:
             f.seek(0, 2); n = f.tell(); f.seek(max(0, n - 400000)); lines = f.read().decode("utf-8", "ignore").splitlines()[(1 if n > 400000 else 0):]
-    except Exception: return out
+    except Exception: return []
+    out = []
     for l in lines:
         try: r = json.loads(l)
         except Exception: continue
-        if not r.get("ts"): continue
-        m = re.match(r"Thread: .*\((\w[\w-]*)\)", r.get("text", ""))
-        out.setdefault(m.group(1) if m else "main", []).append({"ts": int(r["ts"] * 1e9), "at": r.get("at", "")[:5], "text": clean_msg(r.get("text", ""))[:3000]})
+        if not isinstance(r, dict) or not r.get("ts"): continue
+        if not isinstance(r.get("n"), int): r["n"] = int(r["ts"] * 1000)
+        if not r.get("thread"):
+            m = re.match(r"Thread: .*\((\w[\w-]*)\)", r.get("text", ""))
+            r["thread"] = m.group(1) if m else "main"
+        out.append(r)
+    return out
+
+
+def add_msg(text, thread, cid, page):
+    """Append one message with the next number. The same cid twice (a retry whose first try did arrive) is stored once."""
+    import fcntl
+    with open(INBOX + ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # two devices sending at once still get distinct, ordered numbers
+        recs = inbox_tail()
+        if cid:
+            for r in recs:
+                if r.get("cid") == cid: return r["n"]
+        n = max([r["n"] for r in recs] or [0]) + 1
+        rec = {"n": n, "cid": cid or None, "thread": thread, "at": time.strftime("%H:%M:%S"), "ts": time.time(), "page": page, "text": text}
+        with open(INBOX, "a") as f: f.write(json.dumps(rec) + "\n")
+        return n
+
+
+def thread_msgs(recs):
+    """Your messages from every device: one list per thread in server order (newest 40), threads with no reply yet included."""
+    out = {}
+    for r in sorted(recs, key=lambda r: r["n"]):
+        out.setdefault(r["thread"], []).append({"n": r["n"], "cid": r.get("cid"), "at": r.get("at", "")[:5], "text": clean_msg(r.get("text", ""))[:3000]})
     return {k: v[-40:] for k, v in out.items()}
 
 
+def mark_read(d, recs):
+    """Replies written before replies recorded `read` get one from time: the newest message of their thread that arrived
+    before the reply was saved. Replies with `read` are placed by what Claude actually read."""
+    def fill(x, t):
+        if isinstance(x, dict) and x.get("v") and not isinstance(x.get("read"), int):
+            x["read"] = max([r["n"] for r in recs if r["thread"] == t and r["ts"] * 1e9 <= x["v"]] or [0])
+    fill(d, d.get("thread") or "main")  # files from before threads: the top-level reply is the current one
+    for t, th in (d.get("threads") or {}).items():
+        if isinstance(th, dict): fill(th.get("cur"), t)
+    for h in d.get("history") or []:
+        if isinstance(h, dict): fill(h, h.get("thread") or "main")
+
+
+LOCAL_TEAM = 4  # Think without Cerver: a Team of up to 4 agents on this computer
 # Cerver is optional: everything works on this computer alone. Connecting adds your other computers and the phone over Cerver net.
 
 
@@ -463,6 +505,16 @@ class H(http.server.BaseHTTPRequestHandler):
             if sid and not re.fullmatch(tool + r":[\w.-]+", str(sid)): return s._json(400, {"error": "bad session id"})
             r = agent_send(tool, text, sid, b.get("cwd"))
             return s._json(400 if "error" in r else 200, r)
+        if s.path == "/tournament/apply":  # write a finished run's combined changes into the real project
+            if not s._own_origin() or (s.headers.get("Content-Type") or "").split(";")[0] != "application/json":
+                return s._json(403, {"error": "not allowed from this origin"})
+            try: b = json.loads(s.rfile.read(min(int(s.headers.get("Content-Length") or 0), 2000)) or b"{}")
+            except Exception: return s._json(400, {"error": "bad json"})
+            rid = str(b.get("id") or "")
+            if not re.fullmatch(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{4}", rid): return s._json(400, {"error": "bad id"})
+            import tournament
+            try: return s._json(200, {"ok": True, "applied": tournament.apply(HOME, rid)})
+            except (ValueError, FileNotFoundError) as e: return s._json(400, {"error": str(e)})
         if s.path == "/tournament":  # Think as a tournament: N agents answer, judges pick until one is left
             if not s._own_origin() or (s.headers.get("Content-Type") or "").split(";")[0] != "application/json":
                 return s._json(403, {"error": "not allowed from this origin"})
@@ -472,12 +524,18 @@ class H(http.server.BaseHTTPRequestHandler):
             q = str(b.get("q") or "").strip()
             if not q: return s._json(400, {"error": "empty question"})
             import tournament
-            th = str(b.get("thread") or "main")[:40]
+            # Think without Cerver: Team with up to 4 agents, on this computer. Everything else needs Connect with Cerver.
+            local_ok = b.get("kind") == "team" and int(b.get("parts") or 2) * int(b.get("tries") or 1) <= LOCAL_TEAM
+            if not local_ok and not _cerver_load().get("token"):
+                return s._json(402, {"error": "This needs Cerver. Without it, Think runs Team with up to %d agents." % LOCAL_TEAM, "need": "cerver"})
+            th = str(b.get("thread") or "main")[:100]
             cx = str(b.get("ctx") or "")[:6000]
             cw = b.get("cwd") or None  # the project the agents copy: set by whoever starts the run (the page passes the thread's folder)
-            try: tid = (tournament.start_team(HOME, q[:20000], int(b.get("parts") or 2), int(b.get("tries") or 1), th, cx, cw) if b.get("kind") == "team"
-                        else tournament.start_flow(HOME, b["kind"], q[:20000], int(b.get("n") or 4), th, cx, cw) if b.get("kind") in tournament.FLOWS
-                        else tournament.start(HOME, q[:20000], int(b.get("n") or 8), th, cx, cw))
+            mx = b.get("mix") if b.get("mix") in ("claude", "codex") else None   # which tools the agents use; none = mix both
+            au = b.get("auto") is not False   # find the right folder first, unless the person typed one
+            try: tid = (tournament.start_team(HOME, q[:20000], int(b.get("parts") or 2), int(b.get("tries") or 1), th, cx, cw, mx, au) if b.get("kind") == "team"
+                        else tournament.start_flow(HOME, b["kind"], q[:20000], int(b.get("n") or 4), th, cx, cw, mx, au) if b.get("kind") in tournament.FLOWS
+                        else tournament.start(HOME, q[:20000], int(b.get("n") or 8), th, cx, cw, mx, au))
             except ValueError as e: return s._json(400, {"error": str(e)})
             return s._json(200, {"ok": True, "id": tid})
         if s.path == "/upload":  # an image dropped or pasted on the page; Claude opens it from the saved path
@@ -497,9 +555,11 @@ class H(http.server.BaseHTTPRequestHandler):
         except Exception: return s._json(400, {"error": "bad json"})
         text = (d.get("text") or "").strip()
         if not text: return s._json(400, {"error": "empty"})
-        rec = {"at": time.strftime("%H:%M:%S"), "ts": time.time(), "page": d.get("page", "steer"), "text": text[:20000]}
-        with open(INBOX, "a") as f: f.write(json.dumps(rec) + "\n")
-        return s._json(200, {"ok": True})
+        th = str(d.get("thread") or "")
+        if not re.fullmatch(r"\w[\w-]*", th):
+            m = re.match(r"Thread: .*\((\w[\w-]*)\)", text); th = m.group(1) if m else "main"
+        cid = str(d.get("cid") or "")[:64]
+        return s._json(200, {"ok": True, "n": add_msg(text[:20000], th, cid, d.get("page", "steer"))})
 
     def do_GET(s):
         if not s._phone_ok(): return
@@ -511,9 +571,10 @@ class H(http.server.BaseHTTPRequestHandler):
             return s._send(200, open(os.path.join(HERE, "steer.html"), "rb").read(), TYPES[".html"])
         if p == "/claude-out.json":
             try:
-                d = json.load(open(OUT)); d["sent"] = sent_msgs()
-                return s._send(200, json.dumps(d).encode(), TYPES[".json"])
-            except FileNotFoundError: return s._json(200, {"v": 0, "reply": "", "questions": []})
+                d = json.load(open(OUT))
+            except FileNotFoundError: d = {"v": 0, "reply": "", "questions": []}
+            recs = inbox_tail(); mark_read(d, recs); d["msgs"] = thread_msgs(recs)
+            return s._send(200, json.dumps(d).encode(), TYPES[".json"])
         if p == "/cerver/connect":
             try: u = cerver_connect_url(s.server.server_address[1])
             except Exception as e: return s._send(502, ("Couldn't reach Cerver: %s" % e).encode(), "text/plain; charset=utf-8")

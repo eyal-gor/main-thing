@@ -1,6 +1,9 @@
 """Write Claude's next reply to the questions page, keeping history.
 
-usage: steer reply <json-file with {you, reply, thread?, threads?, main?, later?, questions?, keep_questions?, needs_chat?}>
+usage: steer reply <json-file with {you, reply, read, thread?, threads?, main?, later?, questions?, keep_questions?, needs_chat?}>
+read: the n of the last message of this thread you read (every inbox line has "n"). The page shows the messages up to it
+      above this reply and the ones after it (sent while you were writing) below it, still waiting. Left out, the page
+      guesses from time, which puts a message sent while you wrote above your reply as if you had read it.
 thread: id of the conversation this reply belongs to (default: the last reply's). Each thread keeps its own current reply,
         questions and needs_chat, so several Claude sessions can share the page: each writes only its own thread.
 threads: {id: {"t": "label", "main": {...}}} merged into the stored thread. keep_needs_chat: 1 keeps this thread's amber strip.
@@ -62,12 +65,51 @@ def project_id(path):
     return path.replace('/', '-').replace('_', '-').replace('.', '-')
 
 
+def _claude_cwd_project():
+    import subprocess
+    pid = os.getppid()
+    for _ in range(12):
+        try:
+            out = subprocess.run(['ps', '-o', 'ppid=,comm=', '-p', str(pid)], capture_output=True, text=True).stdout.strip()
+        except Exception: return None
+        if not out: return None
+        ppid, comm = out.split(None, 1)
+        if os.path.basename(comm.strip()) == 'claude':
+            cw = subprocess.run(['lsof', '-a', '-p', str(pid), '-d', 'cwd', '-Fn'], capture_output=True, text=True).stdout
+            n = [l[1:] for l in cw.splitlines() if l.startswith('n')]
+            return project_id(n[0]) if n else None
+        pid = int(ppid)
+        if pid <= 1: return None
+    return None
+
+
+def calling_session(arg):
+    """The Claude Code session that ran this command: the most recent session log that mentions this reply file.
+    Links the thread to that session, even when the reply runs from another folder."""
+    import glob
+    name, now, best = os.path.basename(arg), time.time(), None
+    for f in glob.glob(os.path.expanduser('~/.claude/projects/*/*.jsonl')):
+        try:
+            mt = os.path.getmtime(f)
+            if now - mt > 300: continue
+            with open(f, 'rb') as fh:
+                fh.seek(max(0, os.path.getsize(f) - 300000)); tail = fh.read().decode('utf-8', 'ignore')
+        except OSError: continue
+        if name in tail and (best is None or mt > best[0]): best = (mt, f)
+    if not best:  # not in a log yet: use the folder the calling Claude process started in
+        return None, _claude_cwd_project()
+    f = best[1]
+    return 'claude:' + os.path.basename(f)[:-6], os.path.basename(os.path.dirname(f))
+
+
 def main():
     if len(sys.argv) != 2:
         fail('usage: reply.py <file.json>')
     new = json.load(open(sys.argv[1]))
     if not isinstance(new, dict) or not new.get('reply'):
         fail('the file needs at least {"reply": "..."}')
+    if 'read' in new and (type(new['read']) is not int or new['read'] < 0):
+        fail('read must be the n of the last inbox message you read (a whole number)')
     import fcntl
     lock = open(OUT + '.lock', 'w'); fcntl.flock(lock, fcntl.LOCK_EX)  # several Claude sessions may write at once
     try:
@@ -84,11 +126,14 @@ def main():
     for k, v in (new.get('threads') or {}).items():  # rename / set a thread's main thing (merged, cur kept)
         threads[k] = {**threads.get(k, {}), **v}
     th = threads.setdefault(thread, {'t': thread})
+    sid, sproj = calling_session(sys.argv[1])
+    if sid: th['sid'] = sid   # the session that wrote it owns the thread
+    if sproj: th['project'] = sproj
     th.setdefault('project', new.get('project') or project_id(os.getcwd()))
     prev = th.get('cur') or {}
     hist = cur.get('history', [])
     if prev.get('reply'):
-        hist.insert(0, {'at': prev.get('at', ''), 'you': prev.get('you', ''), 'reply': prev['reply'], 'thread': thread, 'v': prev.get('v')})
+        hist.insert(0, {'at': prev.get('at', ''), 'you': prev.get('you', ''), 'reply': prev['reply'], 'thread': thread, 'v': prev.get('v'), 'read': prev.get('read')})
     if 'questions' in new:
         qs = new['questions']
     elif new.get('keep_questions'):
@@ -105,7 +150,7 @@ def main():
     if main_ is not None and not (isinstance(main_, dict) and main_.get('t')):
         fail('main must be {"t": "...", "next"?: "...", "why"?: "..."}')
     v = time.time_ns(); at = time.strftime('%H:%M')
-    th['cur'] = {'v': v, 'at': at, 'you': new.get('you', ''), 'reply': new['reply'], 'questions': qs,
+    th['cur'] = {'v': v, 'at': at, 'you': new.get('you', ''), 'reply': new['reply'], 'read': new.get('read'), 'questions': qs,
                  'needs_chat': str(new['needs_chat']) if new.get('needs_chat') else (prev.get('needs_chat') if new.get('keep_needs_chat') else None)}
     allq = [q for t in threads.values() if isinstance(t, dict) for q in (t.get('cur') or {}).get('questions', [])]
     d = {'v': v, 'at': at, 'you': th['cur']['you'], 'reply': th['cur']['reply'],
