@@ -1,7 +1,7 @@
 """How to Work as a tournament: N agents answer the same question, a judge compares two answers at a time,
 and the better one goes on until one is left. Runs Claude and Codex on this Mac, on your own logins.
 
-State lives in ~/.steer/tournaments/<id>.json so the page can draw the bracket while it fills in."""
+State lives in ~/.mainthing/tournaments/<id>.json so the page can draw the bracket while it fills in."""
 import json, os, random, re, shutil, subprocess, threading, time
 
 SIZES = (4, 8, 16)
@@ -38,7 +38,8 @@ _LOCK = threading.Lock()
 
 
 def _exe(tool):
-    return shutil.which(tool) or {"codex": "/opt/homebrew/bin/codex", "claude": os.path.expanduser("~/.local/bin/claude")}[tool]
+    return shutil.which(tool) or {"codex": "/opt/homebrew/bin/codex", "claude": os.path.expanduser("~/.local/bin/claude"),
+                                  "freehand": os.path.expanduser("~/.local/bin/freehand")}[tool]
 
 
 WORKDIR = """You are working in your own private copy of the project, at {w}. Read any file you need. You may change files
@@ -62,6 +63,13 @@ def _run(tool, prompt, cwd, secs, ctx="", work=None):
     run_in = work or cwd
     if tool == "codex":
         args = [_exe("codex"), "exec", "--skip-git-repo-check", "--ephemeral", "-c", "model_provider=openai", "-o", out] + (["-s", "workspace-write"] if work else []) + [prompt]
+    elif tool == "freehand":
+        # Microsoft's Freehand (github.com/microsoft/FreeHand): one bash tool, the model decides the rest. Headless: summary on stdout.
+        # It has no sandbox and no read-only mode, so it always runs inside the agent's own folder (its copy, or its scratch folder).
+        if not os.path.exists(_exe("freehand")):
+            text, e2 = _run("claude", prompt, cwd, secs, "", work)
+            return (text and "(Freehand isn't installed on this computer; Claude did this one.)\n\n" + text), e2
+        args = [_exe("freehand"), "-p", prompt]
     else:
         args = [_exe("claude"), "-p", "--no-session-persistence"] + (["--permission-mode", "acceptEdits"] if work else []) + [prompt]
     try:
@@ -72,9 +80,9 @@ def _run(tool, prompt, cwd, secs, ctx="", work=None):
     if p.returncode != 0 or not text:
         tail = [l for l in (p.stderr or p.stdout or "").splitlines() if l.strip()][-2:]
         err = (" · ".join(tail) or "no answer")[:300]
-        if tool == "codex" and "usage limit" in err.lower():  # Codex is out for now: Claude takes the turn
+        if tool in ("codex", "freehand") and "usage limit" in err.lower():  # Codex is out for now: Claude takes the turn
             text, e2 = _run("claude", prompt, cwd, secs, "", work)
-            return (text and "(Codex hit its usage limit; Claude did this one.)\n\n" + text), e2
+            return (text and "(%s hit its usage limit; Claude did this one.)\n\n" % tool.title() + text), e2
         return None, err
     return text, None
 
@@ -168,14 +176,14 @@ def diffs_text(players, limit=90000):
 
 
 class Tournament:
-    only = None   # "claude" or "codex": every agent in the run uses that one. None mixes both.
+    only = None   # "claude", "codex" or "freehand": every agent in the run uses that one. None mixes Claude and Codex.
 
     def T(self, tool):
         return self.only or tool
 
     def use(self, mix):
-        """Pick which tools the run uses: mix (default), claude, or codex."""
-        self.only = mix if mix in ("claude", "codex") else None
+        """Pick which tools the run uses: mix (default), claude, codex or freehand."""
+        self.only = mix if mix in ("claude", "codex", "freehand") else None
         self.s["mix"] = self.only or "mix"
         for p in self.s.get("players", []): p["tool"] = self.T(p["tool"])
         return self
@@ -377,8 +385,8 @@ def resolve_folder(f):
 
 
 def allowed_roots():
-    """Folders Think may pick a project from: STEER_FOLDERS (colon-separated), else ~/Code."""
-    raw = os.environ.get("STEER_FOLDERS") or os.path.expanduser("~/Code")
+    """Folders Think may pick a project from: MAINTHING_FOLDERS (colon-separated), else ~/Code."""
+    raw = os.environ.get("MAINTHING_FOLDERS") or os.path.expanduser("~/Code")
     return [os.path.realpath(os.path.expanduser(x)) for x in raw.split(":") if x.strip() and os.path.isdir(os.path.expanduser(x))]
 
 
@@ -514,12 +522,7 @@ class Team(Tournament):
             if not res:
                 S["merge"].update(state="failed", error="no agent finished"); S["status"] = "failed"; self.save(); return
             work = "\n\n".join("=== Part %d: %s ===\n%s" % (k + 1, pt["title"], pt["result"]) for k, pt in res)
-            # blind spots: one agent reads all the picked parts and looks for what nobody covered
-            B = S.setdefault("blind", {"state": "running"}); self.save()
-            with self.sem:
-                text, err = _run(self.T("codex"), BLIND.format(q=S["q"], work=work), os.path.join(self.dir, self.id, "blind"), ANSWER_SECS, self.ctx)
-            B.update(state="done" if text else "failed", answer=text, error=err); self.save()
-            if text: work += "\n\n=== Blind spots (what the parts missed) ===\n" + text
+            # no separate blind-spot step: several agents on different computers doing the same part already catch what one misses
             S["merge"]["state"] = "running"; self.save()
             md = os.path.join(self.dir, self.id, "merge"); mw = self._copy(S["merge"], md)
             prompt = MERGE.format(q=S["q"], work=work)
@@ -876,7 +879,7 @@ def start_flow(home, kind, q, n, thread, ctx="", cwd=None, mix=None, auto=False)
 
 
 def remerge(home, rid):
-    """Run a Team's blind-spot check and merge again (after Codex ran out, say), on the work its agents already did."""
+    """Run a Team's merge again (after Codex ran out, say), on the work its agents already did."""
     s = json.load(open(os.path.join(home, "tournaments", rid + ".json")))
     if s.get("kind") != "team": raise ValueError("only Team runs")
     t = Team.__new__(Team)

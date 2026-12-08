@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Steer server: serves the page, takes answers (POST /inbox), shows what Claude Code is doing (GET /activity).
+"""Main Thing server: serves the page, takes answers (POST /inbox), shows what Claude Code is doing (GET /activity).
 
 Local only (127.0.0.1). Standard library only.
-Data lives in ~/.steer (or $STEER_HOME): claude-out.json (Claude's reply + questions), inbox.jsonl (your answers).
+Data lives in ~/.mainthing (or $MAINTHING_HOME): claude-out.json (Claude's reply + questions), inbox.jsonl (your answers).
 """
 import http.server, json, os, re, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-HOME = os.path.expanduser(os.environ.get("STEER_HOME", "~/.steer"))
-PORT = int(os.environ.get("STEER_PORT", "7878"))
+HOME = os.path.expanduser(os.environ.get("MAINTHING_HOME", "~/.mainthing"))
+PORT = int(os.environ.get("MAINTHING_PORT", "7878"))
 INBOX = os.path.join(HOME, "inbox.jsonl")
 OUT = os.path.join(HOME, "claude-out.json")
 UPLOADS = os.path.join(HOME, "uploads")
@@ -30,7 +30,7 @@ def _label(name, i):
             w = [x for x in seg.strip().split() if "=" not in x and not x.startswith("-")]
             if not w or w[0] in ("cd", "echo", "sleep", "export"): continue
             prog = os.path.basename(w[0])
-            sub = w[1] if len(w) > 1 and re.fullmatch(r"[a-z][a-z-]{1,15}", w[1]) and prog in ("git", "npm", "npx", "gh", "wrangler", "node", "steer") else ""
+            sub = w[1] if len(w) > 1 and re.fullmatch(r"[a-z][a-z-]{1,15}", w[1]) and prog in ("git", "npm", "npx", "gh", "wrangler", "node", "mainthing") else ""
             if re.fullmatch(r"[\w.+-]{1,24}", prog): progs.append((prog + " " + sub).strip())
         progs = list(dict.fromkeys(progs))[:3]
         return "Running " + (", ".join(progs) if progs else "a command")
@@ -446,7 +446,7 @@ class H(http.server.BaseHTTPRequestHandler):
         tok = _phone_tokens()
         ck = dict(x.strip().split("=", 1) for x in (s.headers.get("Cookie") or "").split(";") if "=" in x)
         if ck.get("mt") and ck["mt"] in tok: return True
-        if s.command == "GET" and p in ("/", "/steer"): s._send(200, PAIR_PAGE.encode(), "text/html; charset=utf-8")
+        if s.command == "GET" and p in ("/", "/mainthing"): s._send(200, PAIR_PAGE.encode(), "text/html; charset=utf-8")
         else: s._json(401, {"error": "pair this device first"})
         return False
 
@@ -541,7 +541,7 @@ class H(http.server.BaseHTTPRequestHandler):
             th = str(b.get("thread") or "main")[:100]
             cx = str(b.get("ctx") or "")[:6000]
             cw = b.get("cwd") or None  # the project the agents copy: set by whoever starts the run (the page passes the thread's folder)
-            mx = b.get("mix") if b.get("mix") in ("claude", "codex") else None   # which tools the agents use; none = mix both
+            mx = b.get("mix") if b.get("mix") in ("claude", "codex", "freehand") else None   # which tools the agents use; none = mix both
             au = b.get("auto") is not False   # find the right folder first, unless the person typed one
             try: tid = (tournament.start_team(HOME, q[:20000], int(b.get("parts") or 2), int(b.get("tries") or 1), th, cx, cw, mx, au) if b.get("kind") == "team"
                         else tournament.start_flow(HOME, b["kind"], q[:20000], int(b.get("n") or 4), th, cx, cw, mx, au) if b.get("kind") in tournament.FLOWS
@@ -569,7 +569,7 @@ class H(http.server.BaseHTTPRequestHandler):
         if not re.fullmatch(r"\w[\w-]*", th):
             m = re.match(r"Thread: .*\((\w[\w-]*)\)", text); th = m.group(1) if m else "main"
         cid = str(d.get("cid") or "")[:64]
-        return s._json(200, {"ok": True, "n": add_msg(text[:20000], th, cid, d.get("page", "steer"))})
+        return s._json(200, {"ok": True, "n": add_msg(text[:20000], th, cid, d.get("page", "mainthing"))})
 
     def do_GET(s):
         if not s._phone_ok(): return
@@ -577,8 +577,8 @@ class H(http.server.BaseHTTPRequestHandler):
 
     def _get(s):
         p = s.path.split("?")[0]
-        if p in ("/", "/steer", "/questions.html", "/steer.html"):
-            return s._send(200, open(os.path.join(HERE, "steer.html"), "rb").read(), TYPES[".html"])
+        if p in ("/", "/mainthing", "/questions.html", "/mainthing.html"):
+            return s._send(200, open(os.path.join(HERE, "mainthing.html"), "rb").read(), TYPES[".html"])
         if p == "/claude-out.json":
             try:
                 d = json.load(open(OUT))
@@ -624,7 +624,7 @@ class H(http.server.BaseHTTPRequestHandler):
             import tournament, urllib.parse
             th = urllib.parse.parse_qs(s.path.partition("?")[2]).get("thread", [None])[0]
             return s._json(200, {"tournaments": tournament.listing(HOME, th)})
-        if p == "/health": return s._json(200, {"ok": True, "home": HOME, "page": os.path.getmtime(os.path.join(HERE, "steer.html"))})
+        if p == "/health": return s._json(200, {"ok": True, "home": HOME, "page": os.path.getmtime(os.path.join(HERE, "mainthing.html"))})
         f = os.path.realpath(os.path.join(HOME, p.lstrip("/")))  # extra files Claude drops next to the reply (images)
         if f.startswith(os.path.realpath(HOME) + os.sep) and os.path.isfile(f) and os.path.splitext(f)[1] in TYPES and not f.endswith(".jsonl"):
             return s._send(200, open(f, "rb").read(), TYPES[os.path.splitext(f)[1]])
@@ -633,8 +633,8 @@ class H(http.server.BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", PORT), H)
-    print(f"steer on http://127.0.0.1:{PORT}  (data: {HOME})", flush=True)
-    na = os.environ.get("STEER_NO_NET") is None and net_address()
+    print(f"mainthing on http://127.0.0.1:{PORT}  (data: {HOME})", flush=True)
+    na = os.environ.get("MAINTHING_NO_NET") is None and net_address()
     if na:  # also on Cerver net, for your phone (paired devices only)
         import threading
         try:

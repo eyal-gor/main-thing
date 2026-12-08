@@ -1,6 +1,6 @@
 # Main Thing
 
-A local page for steering Claude Code and Codex. It keeps you on the one thing that matters.
+A local page for directing Claude Code and Codex. It keeps you on the one thing that matters.
 
 Website: [mainthing.autobirds.com](https://mainthing.autobirds.com)
 
@@ -16,7 +16,7 @@ Claude puts its reply and its questions on the page. You pick, rate 1–5, rule 
 - **Keep sending while Claude works.** Answers are saved in your browser until they are sent.
 - **Sessions:** your Claude Code and Codex sessions in one list. Start or continue either from the page.
 - **How to Work:** run many agents on one job and watch it live.
-  - **Team** (the grid): a manager splits the job into parts (columns), several agents compete on each part (rows), a pick keeps the right answers per part, a blind-spot check looks for what nobody covered, and a merge writes one answer.
+  - **Team** (the grid): a manager splits the job into parts (columns), several agents compete on each part (rows), each on its own computer so what one misses another catches, a pick keeps the best answer per part, and a merge puts the best parts into one answer.
   - **Tournament:** every agent answers the same question; a judge keeps the better of two until one wins.
   - **Funnel, Map, Critic loop, Angles:** sketch many and build the best two; one agent per item; write, attack and fix; a circle of agents each looking a different way.
   - Each agent can get its own copy of a project folder to read and edit; your real files are not touched. Runs on this computer, on your own Claude and Codex logins, up to 16 agents.
@@ -26,24 +26,24 @@ Python 3 standard library only, no install. Works on its own computer with no ac
 
 ## What leaves your computer
 
-- The page and all its data (`~/.steer`: replies, your answers, uploads, runs) stay on your computer.
-- **Cerver, only if you connect it:** signing in (OAuth), and reading your list of computers. The sign-in token is stored in `~/.steer/cerver-connection` (readable only by you). No messages, files or answers are sent to Cerver.
+- The page and all its data (`~/.mainthing`: replies, your answers, uploads, runs) stay on your computer.
+- **Cerver, only if you connect it:** signing in (OAuth), and reading your list of computers. The sign-in token is stored in `~/.mainthing/cerver-connection` (readable only by you). No messages, files or answers are sent to Cerver.
 - **Claude and Codex:** the agents you start send their prompts to Anthropic or OpenAI, under your own login, as they always do.
 - The page listens on `127.0.0.1`, plus your Cerver net address when it is up. A device on Cerver net gets in only after pairing with a code shown on your computer.
 
 ## Use
 
 ```bash
-ln -s "$PWD/steer" ~/.local/bin/steer
-steer                  # start the server and open http://127.0.0.1:7878/
-steer reply r.json     # Claude writes its next reply and questions
-steer watch [thread]   # stream answers as they arrive (Claude runs this in a Monitor)
-steer last 3           # the last answers
-steer test             # smoke test (needs Playwright: npm i playwright, or set PLAYWRIGHT_PATH)
-steer stop
+ln -s "$PWD/mainthing" ~/.local/bin/mainthing
+mainthing                  # start the server and open http://127.0.0.1:7878/
+mainthing reply r.json     # Claude writes its next reply and questions
+mainthing watch [thread]   # stream answers as they arrive (Claude runs this in a Monitor)
+mainthing last 3           # the last answers
+mainthing test             # smoke test (needs Playwright: npm i playwright, or set PLAYWRIGHT_PATH)
+mainthing stop
 ```
 
-Data lives in `~/.steer`. Set the port with `STEER_PORT` (default 7878). `STEER_NO_NET=1` keeps the page off Cerver net.
+Data lives in `~/.mainthing`. Set the port with `MAINTHING_PORT` (default 7878). `MAINTHING_NO_NET=1` keeps the page off Cerver net.
 
 ## Reply format
 

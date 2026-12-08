@@ -1,0 +1,21 @@
+#!/bin/bash
+# mainthing: a local page where you direct Claude (questions with options, ratings, notes, a pinned main thing).
+DIR="$(cd "$(dirname "$(readlink -f "$0" 2>/dev/null || python3 -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$0")")" && pwd)"
+export MAINTHING_HOME="${MAINTHING_HOME:-$HOME/.mainthing}"; PORT="${MAINTHING_PORT:-7878}"; URL="http://127.0.0.1:$PORT/"
+up(){ curl -s -m 2 "$URL/health" >/dev/null; }
+case "$1" in
+  start|"")  mkdir -p "$MAINTHING_HOME"
+             if ! up; then nohup python3 "$DIR/server.py" >"$MAINTHING_HOME/server.log" 2>&1 & for i in 1 2 3 4 5 6 7 8 9 10; do up && break; sleep 0.3; done; fi
+             up && echo "mainthing: $URL" || { echo "mainthing: server did not start, see $MAINTHING_HOME/server.log"; exit 1; }
+             [ "$1" = start ] || [ -n "$MAINTHING_NO_OPEN" ] || open "$URL" 2>/dev/null || xdg-open "$URL" 2>/dev/null ;;
+  open)      U="$URL"; [ -n "$2" ] && U="$URL?thread=$2"   # mainthing open kompany: the page opens on that thread
+             "$0" start >/dev/null && (open "$U" 2>/dev/null || xdg-open "$U") ;;
+  stop)      pkill -f "$DIR/server.py" && echo "mainthing: stopped" || echo "mainthing: not running" ;;
+  status)    up && echo "running: $URL (data: $MAINTHING_HOME)" || echo "not running" ;;
+  reply)     shift; python3 "$DIR/reply.py" "$@" ;;
+  watch)     touch "$MAINTHING_HOME/inbox.jsonl"
+             if [ -n "$2" ]; then tail -n 0 -F "$MAINTHING_HOME/inbox.jsonl" | grep --line-buffered -F "($2)\\n"; else exec tail -n 0 -F "$MAINTHING_HOME/inbox.jsonl"; fi ;;
+  last)      tail -n "${2:-3}" "$MAINTHING_HOME/inbox.jsonl" 2>/dev/null ;;
+  test)      cd "$DIR" && node test.cjs ;;
+  *)         echo "usage: mainthing [start|open [thread]|stop|status|reply <file.json>|watch [thread]|last [n]|test]"; exit 1 ;;
+esac

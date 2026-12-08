@@ -1,6 +1,6 @@
 """Write Claude's next reply to the questions page, keeping history.
 
-usage: steer reply <json-file with {you, reply, read, thread?, threads?, main?, later?, questions?, keep_questions?, needs_chat?}>
+usage: mainthing reply <json-file with {you, reply, read, thread?, threads?, main?, later?, questions?, keep_questions?, needs_chat?}>
 read: the n of the last message of this thread you read (every inbox line has "n"). The page shows the messages up to it
       above this reply and the ones after it (sent while you were writing) below it, still waiting. Left out, the page
       guesses from time, which puts a message sent while you wrote above your reply as if you had read it.
@@ -27,7 +27,7 @@ The file is validated first and written atomically, so the page never reads a ha
 """
 import json, os, sys, tempfile, time
 
-OUT = os.path.join(os.path.expanduser(os.environ.get("STEER_HOME", "~/.steer")), "claude-out.json")
+OUT = os.path.join(os.path.expanduser(os.environ.get("MAINTHING_HOME", "~/.mainthing")), "claude-out.json")
 
 
 def fail(msg):

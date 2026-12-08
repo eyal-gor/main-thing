@@ -1,11 +1,11 @@
-// Smoke test for the Steer page. Run after any change to steer.html: steer test
-//   (needs the steer server running: steer start)
-// Writes a temporary fixture into ~/.steer and removes it.
+// Smoke test for the Main Thing page. Run after any change to mainthing.html: mainthing test
+//   (needs the Main Thing server running: mainthing start)
+// Writes a temporary fixture into ~/.mainthing and removes it.
 const { chromium } = require(process.env.PLAYWRIGHT_PATH || 'playwright');
 const fs = require('fs');
-const HOME = process.env.STEER_HOME || require('os').homedir() + '/.steer';
+const HOME = process.env.MAINTHING_HOME || require('os').homedir() + '/.mainthing';
 const FIX = HOME + '/.qtest.json';
-const URL = 'http://127.0.0.1:' + (process.env.STEER_PORT || 7878) + '/?src=.qtest.json';
+const URL = 'http://127.0.0.1:' + (process.env.MAINTHING_PORT || 7878) + '/?src=.qtest.json';
 const long = 'Long text that must never be cut off. '.repeat(30);
 function fixture(v, extra) {
   return {
