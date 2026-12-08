@@ -1,0 +1,11 @@
+# The landing page at mainthing.autobirds.com: static files in site/, served by Cloudflare. Deploy: wrangler deploy
+name = "main-thing-site"
+compatibility_date = "2026-07-01"
+workers_dev = false
+
+[assets]
+directory = "./site"
+
+[[routes]]
+pattern = "mainthing.autobirds.com"
+custom_domain = true

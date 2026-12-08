@@ -503,7 +503,17 @@ class H(http.server.BaseHTTPRequestHandler):
             tool = b.get("tool") or ("codex" if s.path == "/codex" else "")
             if tool not in ("claude", "codex"): return s._json(400, {"error": "tool must be claude or codex"})
             if sid and not re.fullmatch(tool + r":[\w.-]+", str(sid)): return s._json(400, {"error": "bad session id"})
-            r = agent_send(tool, text, sid, b.get("cwd"))
+            cw, why = b.get("cwd"), None
+            if not sid:   # a new session: find its project in the Code folder, or make a new p_NN_name one
+                import tournament
+                cw = tournament.resolve_folder(cw)
+                if not cw or cw == "auto":
+                    path, why, new = tournament.find_folder(text, allow_new=True)
+                    if new: cw = tournament.new_project(new); why = "new project: " + (why or new)
+                    elif path: cw = path
+                    else: return s._json(400, {"error": "couldn't pick a folder (%s). Type one in the Folder box." % (why or "no answer")})
+            r = agent_send(tool, text, sid, cw)
+            if why and "ok" in r: r["folder_why"] = why
             return s._json(400 if "error" in r else 200, r)
         if s.path == "/tournament/apply":  # write a finished run's combined changes into the real project
             if not s._own_origin() or (s.headers.get("Content-Type") or "").split(";")[0] != "application/json":
@@ -527,7 +537,7 @@ class H(http.server.BaseHTTPRequestHandler):
             # Think without Cerver: Team with up to 4 agents, on this computer. Everything else needs Connect with Cerver.
             local_ok = b.get("kind") == "team" and int(b.get("parts") or 2) * int(b.get("tries") or 1) <= LOCAL_TEAM
             if not local_ok and not _cerver_load().get("token"):
-                return s._json(402, {"error": "This needs Cerver. Without it, Think runs Team with up to %d agents." % LOCAL_TEAM, "need": "cerver"})
+                return s._json(402, {"error": "This needs Cerver. Without it, How to Work runs Team with up to %d agents." % LOCAL_TEAM, "need": "cerver"})
             th = str(b.get("thread") or "main")[:100]
             cx = str(b.get("ctx") or "")[:6000]
             cw = b.get("cwd") or None  # the project the agents copy: set by whoever starts the run (the page passes the thread's folder)
@@ -586,6 +596,17 @@ class H(http.server.BaseHTTPRequestHandler):
         if p == "/cerver/status":
             try: return s._json(200, cerver_status())
             except Exception as e: return s._json(200, {"connected": bool(_cerver_load().get("token")), "error": str(e)[:200]})
+        if p == "/folders":  # the project folders a new session can start in (newest first), for the page's search box
+            import tournament
+            out = []
+            for rt in tournament.allowed_roots():
+                for d in os.listdir(rt):
+                    fp = os.path.join(rt, d)
+                    if d.startswith(".") or not os.path.isdir(fp): continue
+                    try: out.append({"name": d, "path": fp, "mt": os.path.getmtime(fp)})
+                    except OSError: pass
+            out.sort(key=lambda x: -x["mt"])
+            return s._json(200, {"folders": out[:500]})
         if p == "/sessions":
             try: return s._json(200, sessions())
             except Exception as e: return s._json(500, {"error": str(e)})

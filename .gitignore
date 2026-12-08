@@ -2,3 +2,4 @@
 PLAN.md
 steer.before-gpt.html
 node_modules/
+.wrangler/

@@ -1,4 +1,4 @@
-"""Think as a tournament: N agents answer the same question, a judge compares two answers at a time,
+"""How to Work as a tournament: N agents answer the same question, a judge compares two answers at a time,
 and the better one goes on until one is left. Runs Claude and Codex on this Mac, on your own logins.
 
 State lives in ~/.steer/tournaments/<id>.json so the page can draw the bracket while it fills in."""
@@ -233,28 +233,10 @@ class Tournament:
 
     def pick_folder(self):
         """One quick read-only agent looks through the allowed folders and names the one this task's code lives in."""
-        roots = allowed_roots()
-        if not roots: return
         hint = ("The conversation this came from was in %s, but the task may be about another project." % self.project) if self.project else ""
-        prompt = (CTX.format(c=self.ctx) if self.ctx else "") + PICK.format(q=self.s["q"][:4000], roots="\n".join(roots), hint=hint)
-        # read-only: it may look in the allowed folders but has no tool that writes or runs anything
-        args = [_exe("claude"), "-p", "--no-session-persistence", "--allowedTools", "Read", "Grep", "Glob", "LS",
-                "--disallowedTools", "Edit", "Write", "Bash", "NotebookEdit", "WebFetch", "WebSearch"]
-        for rt in roots[1:]: args += ["--add-dir", rt]
-        try:
-            p = subprocess.run(args + ["--", prompt], cwd=roots[0], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=PICK_SECS)
-            text, err = (p.stdout or "").strip(), ((p.stderr or "").strip()[-200:] or None)
-        except subprocess.TimeoutExpired:
-            text, err = None, "took longer than %d s" % PICK_SECS
-        m = re.search(r"FOLDER:\s*(\S+)", text or "")
-        why = re.search(r"WHY:\s*(.+)", text or "")
-        if not m: self.s["folder_why"] = "couldn't pick a folder (%s); kept %s" % (err or "no answer", self.project or "none"); return
-        f = m.group(1).strip().rstrip(".")
-        if f.lower() == "none": self.project = None; self.s["folder_why"] = (why.group(1).strip() if why else "no code folder needed")[:200]; return
-        r = os.path.realpath(os.path.expanduser(f))
-        if not os.path.isdir(r) or not any(r != rt and r.startswith(rt + os.sep) for rt in roots):
-            self.s["folder_why"] = "the picked folder %s isn't inside the allowed folders; kept %s" % (f, self.project or "none"); return
-        self.project = r; self.s["folder_why"] = (why.group(1).strip() if why else "")[:200]
+        path, why, _ = find_folder(self.s["q"], self.ctx, hint)
+        if path is False: self.s["folder_why"] = "%s; kept %s" % (why, self.project or "none"); return
+        self.project = path; self.s["folder_why"] = why
 
     def _copy(self, p, d):
         if not self.project: return None
@@ -343,6 +325,55 @@ List and search the allowed folders (folder names, README or PLAN files, and gre
 Reply with exactly two lines:
 FOLDER: <absolute path of the project folder, or none>
 WHY: <one short sentence>"""
+
+
+def find_folder(q, ctx="", hint="", allow_new=False):
+    """A read-only agent picks the project folder a task is about, inside the allowed folders.
+    Returns (path, why, new_name): path None = no folder needed; path False = couldn't decide.
+    With allow_new, a task that fits no project gets new_name (and path None)."""
+    roots = allowed_roots()
+    if not roots: return False, "no allowed folders", None
+    extra = ("\nIf no existing project fits, answer FOLDER: new <short_snake_case_name> (2-3 words) for a new project instead." if allow_new else "")
+    prompt = (CTX.format(c=ctx) if ctx else "") + PICK.format(q=q[:4000], roots="\n".join(roots), hint=hint) + extra
+    # read-only: it may look in the allowed folders but has no tool that writes or runs anything
+    args = [_exe("claude"), "-p", "--no-session-persistence", "--allowedTools", "Read", "Grep", "Glob", "LS",
+            "--disallowedTools", "Edit", "Write", "Bash", "NotebookEdit", "WebFetch", "WebSearch"]
+    for rt in roots[1:]: args += ["--add-dir", rt]
+    try:
+        p = subprocess.run(args + ["--", prompt], cwd=roots[0], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=PICK_SECS)
+        text, err = (p.stdout or "").strip(), ((p.stderr or "").strip()[-200:] or None)
+    except subprocess.TimeoutExpired:
+        text, err = None, "took longer than %d s" % PICK_SECS
+    m = re.search(r"FOLDER:\s*(new\s+[\w-]+|\S+)", text or "")
+    why = re.search(r"WHY:\s*(.+)", text or ""); why = (why.group(1).strip() if why else "")[:200]
+    if not m: return False, "couldn't pick a folder (%s)" % (err or "no answer"), None
+    f = m.group(1).strip().rstrip(".")
+    if allow_new and f.lower().startswith("new "):
+        name = re.sub(r"[^a-z0-9_]+", "_", f[4:].lower()).strip("_")[:40] or "project"
+        return None, why, name
+    if f.lower() == "none": return None, why or "no code folder needed", None
+    r = os.path.realpath(os.path.expanduser(f))
+    if not os.path.isdir(r) or not any(r != rt and r.startswith(rt + os.sep) for rt in roots):
+        return False, "the picked folder %s isn't inside the allowed folders" % f, None
+    return r, why, None
+
+
+def new_project(name):
+    """~/Code/p_NN_name, numbered after the highest p_NN there."""
+    root = allowed_roots()[0]
+    nums = [int(m.group(1)) for d in os.listdir(root) for m in [re.match(r"p_(\d+)_", d)] if m]
+    path = os.path.join(root, "p_%d_%s" % ((max(nums) + 1) if nums else 1, name))
+    os.makedirs(path)
+    return path
+
+
+def resolve_folder(f):
+    """A folder typed on the page: a full path, ~/…, or just a project name like p_75_cerver_ai (looked up in the allowed folders)."""
+    f = (f or "").strip()
+    if not f or "/" in f or f.startswith("~"): return os.path.expanduser(f) if f else f
+    for rt in allowed_roots():
+        if os.path.isdir(os.path.join(rt, f)): return os.path.join(rt, f)
+    return f
 
 
 def allowed_roots():
@@ -779,7 +810,63 @@ class Critic(Flow):
         self.result(work); self.finish(cur)
 
 
-FLOWS = {"funnel": (Funnel, (4, 8)), "map": (Map, (4, 8, 16)), "critic": (Critic, (2, 3, 4))}
+ANGLES = """List {n} genuinely different angles for thinking about this problem: each a different lens, role or way in,
+chosen for THIS problem (for example the user, the skeptic, the builder, the money, the long term, the simplest possible,
+the radical option, the competitor). No two may overlap.
+
+Problem:
+{q}
+
+Reply with only a JSON array: [{{"title": "2-4 words", "lens": "how to look at the problem from here, 1 sentence"}}]"""
+
+ANGLE = """Several agents are each thinking about the same problem from a different angle. Yours:
+
+{title}: {lens}
+
+Problem:
+{q}
+
+Think about it only from your angle, fully and concretely: what you see from here that others would miss, and what you
+would do. {where}At most 250 words. Plain text, no preamble."""
+
+SYNTH = """Agents each thought about this problem from a different angle. Bring their views together:
+1. The answer: what to do, in a few lines, taking the strongest points from every angle.
+2. Where the angles agree.
+3. Where they pull against each other, and how you'd settle it.
+4. What only one angle saw that matters.
+
+Problem:
+{q}
+
+{work}
+
+At most 450 words. Plain text."""
+
+
+class Angles(Flow):
+    """A circle of agents: each looks at the problem from a different angle, then one brings the views together."""
+    kind = "angles"
+
+    def run(self):
+        S = self.s; q = S["q"]
+        ls = self.stage("angles", "Pick angles", [_node("angles", "claude")])["nodes"][0]
+        text = self.step(ls, ANGLES.format(n=S["n"], q=q), "angles", JUDGE_SECS)
+        m = re.search(r"\[.*\]", text or "", re.S)
+        try: items = [x for x in json.loads(m.group(0)) if isinstance(x, dict)][:S["n"]] if m else []
+        except Exception: items = []
+        if not items: ls.update(state="failed", error=ls.get("error") or "no angles came back"); return self.finish(None)
+        ls["answer"] = "\n".join("%d. %s: %s" % (i + 1, x.get("title", ""), x.get("lens", "")) for i, x in enumerate(items)); self.save()
+        where = ("Your folder is a copy of the project: read it if it helps, but change nothing. " if self.project else "")
+        it = self.stage("think", "Each from its angle", [dict(_node(str(x.get("title", "angle"))[:40], ["claude", "codex"][i % 2]), task=str(x.get("lens", ""))[:300]) for i, x in enumerate(items)])
+        self.many([(nd, ANGLE.format(q=q, title=nd["label"], lens=nd["task"], where=where), "a%d" % i, ANSWER_SECS, {"copy": bool(self.project)}) for i, nd in enumerate(it["nodes"])])
+        got = [nd for nd in it["nodes"] if nd["state"] == "done"]
+        if not got: return self.finish(None)
+        g = self.stage("synth", "Bring together", [_node("together", "claude")])["nodes"][0]
+        work = "\n\n".join("=== %s (%s) ===\n%s" % (nd["label"], nd["task"], nd["answer"]) for nd in got)
+        self.finish(self.step(g, SYNTH.format(q=q, work=work), "synth", ANSWER_SECS))
+
+
+FLOWS = {"funnel": (Funnel, (4, 8)), "map": (Map, (4, 8, 16)), "critic": (Critic, (2, 3, 4)), "angles": (Angles, (4, 6, 8))}
 
 
 def start_flow(home, kind, q, n, thread, ctx="", cwd=None, mix=None, auto=False):

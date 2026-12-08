@@ -2,6 +2,8 @@
 
 A local page for steering Claude Code and Codex. It keeps you on the one thing that matters.
 
+Website: [mainthing.autobirds.com](https://mainthing.autobirds.com)
+
 Claude puts its reply and its questions on the page. You pick, rate 1–5, rule out, add notes or drop images, then press Send. Your answer lands straight in the Claude session that is watching.
 
 ![Main Thing](docs/screenshot.png)
@@ -13,9 +15,10 @@ Claude puts its reply and its questions on the page. You pick, rate 1–5, rule 
 - **What Claude is doing, live**, read from Claude Code's own session log on your machine.
 - **Keep sending while Claude works.** Answers are saved in your browser until they are sent.
 - **Sessions:** your Claude Code and Codex sessions in one list. Start or continue either from the page.
-- **Think:** run many agents on one job and watch it live.
+- **How to Work:** run many agents on one job and watch it live.
   - **Team** (the grid): a manager splits the job into parts (columns), several agents compete on each part (rows), a pick keeps the right answers per part, a blind-spot check looks for what nobody covered, and a merge writes one answer.
   - **Tournament:** every agent answers the same question; a judge keeps the better of two until one wins.
+  - **Funnel, Map, Critic loop, Angles:** sketch many and build the best two; one agent per item; write, attack and fix; a circle of agents each looking a different way.
   - Each agent can get its own copy of a project folder to read and edit; your real files are not touched. Runs on this computer, on your own Claude and Codex logins, up to 16 agents.
 - **Your phone (with Cerver):** pair it once with a 6-digit code and open the page over Cerver net.
 
