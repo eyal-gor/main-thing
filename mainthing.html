@@ -105,6 +105,9 @@ a{color:var(--accent2)}
 #sess .comp{display:inline-block;font-size:10.5px;color:var(--mute);border:1px solid var(--line);border-radius:999px;padding:0 6px;margin-left:6px;vertical-align:1px;font-weight:400}
 #cerver li span{margin-left:auto;color:var(--mute);font-size:11px}
 #cerver .note{color:var(--mute);font-size:11.5px;margin:4px 0 6px}
+#cerver a.cvconn{display:inline-flex;align-items:center;gap:8px;padding:6px 14px 6px 8px;font-weight:600;font-size:12.5px}
+#cerver .cvlogo{width:18px;height:18px;border-radius:3px;flex:none}
+#cerver a.cvconn+.note{margin:6px 0 2px}
 .setwrap{position:relative}
 #setbtn{border:0;background:none;color:var(--mute);cursor:pointer;font-size:14px;padding:2px 6px;border-radius:6px}
 #setbtn:hover{color:var(--ink);background:var(--line)}
@@ -1386,10 +1389,11 @@ document.addEventListener('click',function(){ $('setp').hidden=true; });
 var TESTMODE=/[?&]src=\.qtest/.test(location.search);
 var HERE=null;
 var CV_ON=false;
+var CV_LOGO='<svg class="cvlogo" viewBox="0 0 4 4" shape-rendering="crispEdges" aria-hidden="true"><rect x="0" y="0" width="1" height="1" fill="#667cf9"/><rect x="1" y="0" width="1" height="1" fill="#857cf5"/><rect x="2" y="0" width="1" height="1" fill="#b07cef"/><rect x="3" y="0" width="1" height="1" fill="#c477b2"/><rect x="0" y="1" width="1" height="1" fill="#578fe4"/><rect x="1" y="1" width="1" height="1" fill="#667cf9"/><rect x="2" y="1" width="1" height="1" fill="#c477b2"/><rect x="3" y="1" width="1" height="1" fill="#d77275"/><rect x="0" y="2" width="1" height="1" fill="#50b6b6"/><rect x="1" y="2" width="1" height="1" fill="#61c996"/><rect x="2" y="2" width="1" height="1" fill="#eca74b"/><rect x="3" y="2" width="1" height="1" fill="#e8864b"/><rect x="0" y="3" width="1" height="1" fill="#61c996"/><rect x="1" y="3" width="1" height="1" fill="#9dc977"/><rect x="2" y="3" width="1" height="1" fill="#f0c84c"/><rect x="3" y="3" width="1" height="1" fill="#eca74b"/></svg>';
 function loadCerver(){ fetch('/cerver/status').then(function(r){return r.json()}).then(function(d){
   CV_ON=!!d.connected; $('thinkp').classList.toggle('nocv',!CV_ON);
   var hc=(d.computers||[]).find(function(c){return c.here}); var nh=hc?hc.name:null; if(nh!==HERE){ HERE=nh; if(typeof paintSess==='function') paintSess(); }
-  if(!d.connected){ $('cvstate').textContent=d.removed?'disconnected on cerver.ai':''; $('cvbody').innerHTML='<div class="note">Optional. Everything here works on this computer. Connect to see your other computers and open this page from your phone.</div><a class="cvbtn" href="/cerver/connect">Connect with Cerver</a>'; return; }
+  if(!d.connected){ $('cvstate').textContent=d.removed?'disconnected on cerver.ai':''; $('cvbody').innerHTML='<a class="cvbtn cvconn" href="/cerver/connect" title="Optional. Everything here works on this computer; connect to use your other computers and open this page from your phone.">'+CV_LOGO+'Connect with Cerver</a><div class="note">Optional: your other computers and phone.</div>'; return; }
   var cs=d.computers||[]; $('cvstate').textContent=d.error?'can\'t reach Cerver':'connected';
   $('cvbody').innerHTML=(cs.length?'<ul>'+cs.map(function(c){ return '<li><i class="'+(c.state==='offline'?'':'on')+'"></i>'+esc(c.name||c.id)+(c.here?' <em class="here">this Mac</em>':'')+'<span>'+esc(c.state||'')+'</span></li>'; }).join('')+'</ul>':'<div class="note">'+(d.error?esc(d.error):'No computers yet. Add one with <code>cerver connect</code>.')+'</div>')+'<button type="button" id="cvoff">Disconnect</button>';
   $('cvoff').onclick=function(){ fetch('/cerver/disconnect',{method:'POST'}).then(loadCerver); };
