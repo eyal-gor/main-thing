@@ -16,7 +16,7 @@ Claude puts its reply and its questions on the page. You pick, rate 1–5, rule 
 - **Keep sending while Claude works.** Answers are saved in your browser until they are sent.
 - **Sessions:** your Claude Code and Codex sessions in one list. Start or continue either from the page.
 - **How to Work:** run many agents on one job and watch it live.
-  - **Team** (the grid): a manager splits the job into parts (columns), several agents compete on each part (rows), each on its own computer so what one misses another catches, a pick keeps the best answer per part, and a merge puts the best parts into one answer.
+  - **Team** (the grid): a manager splits the job into parts (columns), several agents do each part (rows), each on its own computer, a combine takes the right things from every answer for that part (so it covers what any one agent missed), a merge puts the parts into one change, and a test runs the project's checks on the merge.
   - **Tournament:** every agent answers the same question; a judge keeps the better of two until one wins.
   - **Funnel, Map, Critic loop, Angles:** sketch many and build the best two; one agent per item; write, attack and fix; a circle of agents each looking a different way.
   - Each agent can get its own copy of a project folder to read and edit; your real files are not touched. Runs on this computer, on your own Claude and Codex logins, up to 16 agents.

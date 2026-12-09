@@ -37,11 +37,17 @@ def _label(name, i):
     return name
 
 
+class _At(str):
+    """A clock time for display that also remembers its moment (epoch seconds), so the page can order events against threads."""
+    ts = 0
+
+
 def _local(ts):
     try:
         t = time.strptime(ts[:19], "%Y-%m-%dT%H:%M:%S")
         import calendar
-        return time.strftime("%H:%M:%S", time.localtime(calendar.timegm(t)))
+        e = calendar.timegm(t); a = _At(time.strftime("%H:%M:%S", time.localtime(e))); a.ts = e
+        return a
     except Exception:
         return ""
 
@@ -49,7 +55,7 @@ def _local(ts):
 CODEX = os.path.expanduser("~/.codex/sessions")
 
 
-def _tail(f, n=600000):
+def _tail(f, n=4000000):
     with open(f, "rb") as fh:
         fh.seek(0, 2); size = fh.tell(); fh.seek(max(0, size - n)); raw = fh.read().decode("utf-8", "ignore").splitlines()
     return raw[1:] if size > n else raw
@@ -92,7 +98,7 @@ def claude_events(f):
                 ev.append({"at": at, "k": "you", "t": txt[:300]})
             continue
         for x in c if isinstance(c, list) else []:
-            if x.get("type") == "text" and x.get("text", "").strip(): ev.append({"at": at, "k": "say", "t": _clean(x["text"])[:2000]})
+            if x.get("type") == "text" and x.get("text", "").strip(): ev.append({"at": at, "k": "say", "t": x["text"].strip()[:60000]})  # raw: the page draws markdown and ```html blocks
             elif x.get("type") == "tool_use": ev.append({"at": at, "k": "do", "t": _label(x.get("name", "tool"), x.get("input"))})
             elif x.get("type") == "thinking" and (not ev or ev[-1]["k"] != "think"): ev.append({"at": at, "k": "think", "t": "thinking"})
     return ev, cwd
@@ -114,7 +120,7 @@ def codex_events(f):
         if pt == "message" and p.get("role") in ("user", "assistant"):
             txt = " ".join(x.get("text", "") for x in p.get("content") or [] if isinstance(x, dict)).strip()
             if not txt or txt.startswith("<"): continue
-            ev.append({"at": at, "k": "you" if p["role"] == "user" else "say", "t": _clean(txt)[:2000 if p["role"] == "assistant" else 600]})
+            ev.append({"at": at, "k": "you" if p["role"] == "user" else "say", "t": txt.strip()[:60000] if p["role"] == "assistant" else _clean(txt)[:600]})
         elif pt in ("function_call", "custom_tool_call", "local_shell_call"):
             arg = p.get("arguments") or p.get("input") or ""
             try: arg = json.loads(arg).get("cmd") or json.loads(arg).get("command") or arg
@@ -142,6 +148,65 @@ def _session_files(hours=24):
     return out
 
 
+_CODE = os.path.realpath(os.path.expanduser("~/Code"))
+_FOLD = {}
+def _folders(tool, f, cwd):
+    """The project folders a session has worked in: where it started, then the ones its tools touched most (from tool inputs only)."""
+    mt = os.path.getmtime(f)
+    if _FOLD.get(f, (0,))[0] == mt: return _FOLD[f][1]
+    pat = re.compile(r"(?:%s|~/Code)/([A-Za-z0-9][\w.-]*)" % re.escape(_CODE))
+    n = {}
+    for line in _tail(f):
+        if not any(k in line for k in ('"tool_use"', '"function_call"', '"custom_tool_call"', '"local_shell_call"')): continue
+        for m in pat.findall(line):
+            m = m.rstrip(".")
+            if os.path.isdir(os.path.join(_CODE, m)): n[m] = n.get(m, 0) + 1
+    home = os.path.relpath(os.path.realpath(cwd), _CODE).split(os.sep)[0] if cwd and os.path.realpath(cwd).startswith(_CODE + os.sep) else None
+    out = ([home] if home else []) + [k for k, c in sorted(n.items(), key=lambda x: -x[1]) if k != home and c >= 2][:5]
+    _FOLD[f] = (mt, out)
+    return out
+
+
+# A session is named by what it works on, not by the folder it started in. A small model names it from the
+# person's last few messages; names are kept in topics.json and redone after a few new messages.
+_TOPICS = {"d": None, "q": [], "busy": set()}
+def _topics():
+    if _TOPICS["d"] is None:
+        try: _TOPICS["d"] = json.load(open(os.path.join(HOME, "topics.json")))
+        except Exception: _TOPICS["d"] = {}
+    return _TOPICS["d"]
+
+
+def _topic_job(sid, asks, folders, n):
+    import subprocess, tournament
+    prompt = ("Name what this coding session is working on, in 2 to 4 plain words, like \"Main Thing routing\", \"Noknok sign-up\" or \"100 Baggers screener\". "
+              "Prefer the product or project name the person uses over folder names. Weigh the latest messages most.\n\nFolders it worked in: %s\n\nThe person's messages, oldest first:\n%s\n\nReply with the name only."
+              % (", ".join(folders) or "?", "\n".join("- " + a for a in asks)))
+    try:
+        p = subprocess.run([tournament._exe("claude"), "-p", "--no-session-persistence", "--model", "haiku", "--tools", "", "--", prompt],
+                           cwd=os.path.expanduser("~"), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        name = (p.stdout or "").strip().splitlines()[-1].strip(" .\"'*`") if (p.stdout or "").strip() else ""
+    except Exception: name = ""
+    if name and len(name) <= 40:
+        d = _topics(); d[sid] = {"n": n, "topic": name}
+        try:
+            tmp = os.path.join(HOME, "topics.json.tmp"); json.dump(d, open(tmp, "w")); os.replace(tmp, os.path.join(HOME, "topics.json"))
+        except Exception: pass
+    _TOPICS["busy"].discard(sid)
+
+
+def _topic(sid, ev, folders):
+    """This session's topic name if known; asks for a new one in the background when it has none or 3+ new messages came in."""
+    asks = [e["t"].replace("\n", " ")[:160] for e in ev if e["k"] == "you" and not e["t"].startswith(("This session is being continued", "Caveat:", "[Request interrupted"))]
+    asks = asks or ["(Claude said) " + e["t"].replace("\n", " ")[:160] for e in ev if e["k"] == "say"][-3:]  # no messages from you in the recent log: name it from its own replies
+    c = _topics().get(sid)
+    if asks and (not c or len(asks) - c.get("n", 0) >= 3 or len(asks) < c.get("n", 0)) and sid not in _TOPICS["busy"] and len(_TOPICS["busy"]) < 2:
+        import threading
+        _TOPICS["busy"].add(sid)
+        threading.Thread(target=_topic_job, args=(sid, asks[-8:], folders, len(asks)), daemon=True).start()
+    return (c or {}).get("topic")
+
+
 def sessions():
     """Every Claude Code and Codex session on this machine active in the last day, newest first."""
     rows = []
@@ -151,10 +216,72 @@ def sessions():
         mt = os.path.getmtime(f); you = [e["t"] for e in ev if e["k"] == "you"]
         name = os.path.basename(cwd.rstrip("/")) if cwd else "?"
         if "/.cerver/work" in cwd: name = "cerver run"
-        rows.append({"id": tool + ":" + os.path.basename(f)[:-6], "tool": tool, "kind": _kind(tool, f), "project": name, "title": (you[-1] if you else ev[-1]["t"])[:90],
+        sid, kind = tool + ":" + os.path.basename(f)[:-6], _kind(tool, f)
+        folders = _folders(tool, f, cwd)
+        rows.append({"id": sid, "tool": tool, "kind": kind, "project": name, "title": (you[-1] if you else ev[-1]["t"])[:90],
+                     "topic": _topic(sid, ev, folders) if kind != "run" and "/.cerver/" not in cwd else None, "folders": folders,
                      "busy": time.time() - mt < 20 and ev[-1]["k"] != "done", "idle_s": int(time.time() - mt), "mt": mt, "cwd": cwd})
     rows.sort(key=lambda r: -r["mt"])
     return {"sessions": rows[:40]}
+
+
+ROUTE = """Route a message to the coding session it belongs to. Look only; change nothing.
+
+Message: {q}
+
+Open sessions on this computer. Each: n · tool · topic · folders it works in · idle time, then the last things the person asked it:
+{rows}
+
+Rules:
+- Pick the session whose project the message is about: it names the project or product, or describes work that session has been doing.
+- {cur}
+- If the message is plainly about a project or product that no session above works on, answer NEW.
+- SURE is high when the message names that project/product or clearly continues that work; low when it's a guess.
+- HIDE: sessions idle over 3 hours that look finished, never the picked one. Empty if none.
+
+Reply with exactly four lines:
+SESSION: <n, or NEW>
+SURE: <high or low>
+WHY: <one short sentence>
+HIDE: <comma-separated n, or empty>"""
+
+
+def _asks(sid, n=3):
+    """The last few real things the person typed in a session (skipping resumes and system notes)."""
+    d = session(sid) or {}
+    you = [e["t"] for e in d.get("events", []) if e["k"] == "you" and not e["t"].startswith(("This session is being continued", "Caveat:", "[Request interrupted"))]
+    return [y.replace("\n", " ")[:140] for y in you[-n:]]
+
+
+def route(text, current=None):
+    """Pick the open session a message belongs to (or say a new one is needed), plus idle sessions worth hiding.
+    With `current` (the session the message was typed in), short follow-ups stay there."""
+    import subprocess, tournament
+    allr = [r for r in sessions()["sessions"] if r["kind"] != "run" and "/.cerver/" not in (r["cwd"] or "")]
+    live = allr[:12] + [r for r in allr[12:] if r["id"] == current]
+    if not live: return {"pick": None, "why": "no open sessions", "hide": []}
+    rows = "\n".join("%d · %s · %s · %s · idle %s%s\n    asked: %s" % (i + 1, r["tool"], r.get("topic") or "?", ", ".join(r.get("folders") or []) or r["cwd"] or r["project"], ago(r["idle_s"]), "  (the message was typed here)" if r["id"] == current else "",
+                       " | ".join(_asks(r["id"])) or r["title"]) for i, r in enumerate(live))
+    cn = next((i + 1 for i, r in enumerate(live) if r["id"] == current), None)
+    cur = ("It was typed in session %d. A short reply or follow-up with no project of its own (yes, push it, show more, why?) stays in %d." % (cn, cn)) if cn else "Nothing else."
+    try:
+        p = subprocess.run([tournament._exe("claude"), "-p", "--no-session-persistence", "--model", "haiku", "--tools", "", "--", ROUTE.format(q=text[:3000], rows=rows, cur=cur)],
+                           cwd=os.path.expanduser("~"), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        out = p.stdout or ""
+    except subprocess.TimeoutExpired:
+        return {"error": "choosing a session took over a minute"}
+    m = re.search(r"SESSION:\s*\**\s*(\d+|NEW)", out, re.I)
+    if not m: return {"error": "couldn't choose a session (%s)" % ((out or p.stderr or "no answer").strip()[-160:])}
+    why = re.search(r"WHY:\s*(.+)", out); why = (why.group(1).strip() if why else "")[:200]
+    pick = live[int(m.group(1)) - 1] if m.group(1).isdigit() and 0 < int(m.group(1)) <= len(live) else None
+    hm = re.search(r"HIDE:\s*([\d,\s]*)", out); nums = [int(x) for x in re.findall(r"\d+", hm.group(1))] if hm else []
+    hide = [live[n - 1] for n in nums if 0 < n <= len(live) and live[n - 1] is not pick and live[n - 1]["idle_s"] > 3 * 3600 and not live[n - 1]["busy"] and live[n - 1]["id"] != current]
+    sm = lambda r: {"id": r["id"], "tool": r["tool"], "project": r["project"], "topic": r.get("topic"), "title": r["title"], "mt": r["mt"]}
+    sure = bool(re.search(r"SURE:\s*\**\s*high", out, re.I))
+    return {"pick": sm(pick) if pick else None, "sure": sure, "why": why, "hide": [sm(r) for r in hide], "others": [sm(r) for r in live[:6] if r is not pick]}
+
+
+def ago(s): return "now" if s < 60 else "%d min" % (s // 60) if s < 3600 else "%d h" % (s // 3600)
 
 
 def agent_send(tool, text, sid=None, cwd=None):
@@ -196,7 +323,7 @@ def session(sid):
     for tool, f in _session_files(24 * 7):
         if tool + ":" + os.path.basename(f)[:-6] == sid:
             ev, cwd = (claude_events if tool == "claude" else codex_events)(f); mt = os.path.getmtime(f)
-            return {"tool": tool, "cwd": cwd, "busy": time.time() - mt < 20 and bool(ev) and ev[-1]["k"] != "done", "idle_s": int(time.time() - mt), "events": ev[-60:]}
+            return {"tool": tool, "cwd": cwd, "busy": time.time() - mt < 20 and bool(ev) and ev[-1]["k"] != "done", "idle_s": int(time.time() - mt), "events": [dict(e, ts=getattr(e.get("at"), "ts", 0)) for e in ev[-60:]]}
     return None
 
 
@@ -490,6 +617,15 @@ class H(http.server.BaseHTTPRequestHandler):
             c = _cerver_load(); [c.pop(k, None) for k in ("token", "refresh", "at")]; _cerver_save(c)
             _STATUS["v"] = None
             return s._json(200, {"ok": True})
+        if s.path == "/route":  # pick the session a typed message belongs to, or say a new one is needed
+            if not s._own_origin() or (s.headers.get("Content-Type") or "").split(";")[0] != "application/json":
+                return s._json(403, {"error": "not allowed from this origin"})
+            n = int(s.headers.get("Content-Length") or 0)
+            try: b = json.loads(s.rfile.read(min(n, 200000)) or b"{}")
+            except Exception: return s._json(400, {"error": "bad json"})
+            cur = b.get("current")
+            r = route(str(b.get("text") or "").strip() or "?", cur if isinstance(cur, str) and re.fullmatch(r"(claude|codex):[\w.-]+", cur) else None)
+            return s._json(400 if "error" in r else 200, r)
         if s.path in ("/codex", "/agent"):
             # only this page may start Codex: other sites in the browser can't (Origin check + JSON-only, which forces a preflight we never answer)
             if not s._own_origin() or (s.headers.get("Content-Type") or "").split(";")[0] != "application/json":

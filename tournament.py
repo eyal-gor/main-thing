@@ -157,7 +157,7 @@ MERGE_CODE = """
 
 You are also merging CODE. Your own copy of the project is at {w} (a clean copy, as it was when the run started).
 Each agent changed its own copy; their changes are below as diffs. Build ONE combined change in your copy:
-take the picked approach for each part, apply it, resolve conflicts, leave out scratch or helper files the agents made,
+take the combined result for each part, apply it, resolve conflicts, leave out scratch or helper files the agents made,
 then check it works (run the project's tests or a quick check if there is one). In your answer, list the files you
 changed and how you checked them.
 
@@ -449,8 +449,9 @@ Task:
 
 Write the final answer. Lead with the conclusion. At most 450 words. Plain text."""
 
-SUMMARY = """Several agents competed on the same part of a task, independently. Pick the right answers: take the strongest
-answer as the base, keep any correct point the others found that it missed, and drop what's wrong (say briefly why).
+SUMMARY = """Several agents did the same part of a task, independently, each on its own computer. Don't pick a winner:
+combine them. Go through every answer and take the right things from each, especially what only one agent found and the
+others missed, so the result covers more than any single answer. Drop what's wrong (say briefly why).
 
 The whole task:
 {q}
@@ -460,7 +461,7 @@ This part: {title}
 
 {work}
 
-Write the picked result for this part only. At most 300 words. Plain text."""
+Write the combined result for this part only. At most 300 words. Plain text."""
 
 BLIND = """You are the blind-spot checker. A task was split into parts, and each part was answered. Look for what nobody covered:
 missing parts, wrong assumptions, risks, contradictions between parts, questions the person will ask next.
@@ -471,6 +472,34 @@ Task:
 {work}
 
 List the blind spots, most important first, and fill each one briefly yourself where you can. At most 250 words. Plain text."""
+
+TEST_CODE = """You are the tester. The agents' work was merged into one change in the project copy at {w}.
+Test the merged change: run the project's tests, build or type check, whichever it has (look for them; don't invent new
+ones), and try the changed behaviour directly where you can. If something fails because of the merge and the fix is small,
+fix it in {w} and run the checks again.
+
+Task:
+{q}
+
+What the merge says it did:
+{merge}
+
+Start your answer with PASS or FAIL, then what you ran and what happened, and any fix you made. At most 200 words. Plain text."""
+
+TEST_TEXT = """You are the tester. Several agents' work on the parts of this task was merged into one answer. Check the merged
+answer against the parts: is every correct point from the parts kept, is anything wrong, missing or contradictory?
+
+Task:
+{q}
+
+The parts:
+{work}
+
+The merged answer:
+{merge}
+
+If it holds up, start with PASS and say in one or two lines what you checked. Otherwise start with FIXED, one line on what
+was wrong, then a line with only ---, then the corrected full answer (at most 450 words). Plain text."""
 
 MAX_TEAM = 16  # agents at once on this Mac; more needs other computers (not built)
 
@@ -484,7 +513,7 @@ class Team(Tournament):
         self.s = {"id": self.id, "kind": "team", "thread": thread, "q": q, "n": parts * tries, "parts_n": parts, "tries": tries,
                   "status": "running", "created": time.time(), "where": "this Mac", "project": project,
                   "manager": {"state": "running", "error": None}, "parts": [], "players": [],
-                  "merge": {"state": "waiting", "answer": None, "error": None}}
+                  "merge": {"state": "waiting", "answer": None, "error": None}, "test": {"state": "waiting", "answer": None, "error": None}}
         self.sem = threading.Semaphore(AT_ONCE)
         self.save()
 
@@ -532,8 +561,26 @@ class Team(Tournament):
             text, err = _run(mt, prompt, md, ANSWER_SECS + 300, self.ctx, mw)
             S["merge"]["tool"] = mt
             S["merge"].update(state="done" if text else "failed", answer=text, error=err)
-            if text: self.result(mw)
-            S.update(status="done" if text else "failed", ended=time.time()); self.save()
+            if not text: S.update(status="failed", ended=time.time()); self.save(); return
+            self._test(mw, work)
+            self.result(mw)
+            S.update(status="done", ended=time.time()); self.save()
+
+    def _test(self, mw, work):
+        """Test the merge: with code, run the project's own checks on the merged copy (Codex can run commands);
+        without code, check the merged answer against the parts and correct it if something was dropped."""
+        S = self.s; T = S.setdefault("test", {}); T.update(state="running", answer=None, error=None); self.save()
+        td = os.path.join(self.dir, self.id, "test")
+        if mw: tt = self.T("codex"); prompt = TEST_CODE.format(w=mw, q=S["q"], merge=S["merge"]["answer"][:6000])
+        else: tt = self.T("claude"); prompt = TEST_TEXT.format(q=S["q"], work=work[:60000], merge=S["merge"]["answer"])
+        text, err = _run(tt, prompt, td, ANSWER_SECS if mw else JUDGE_SECS, self.ctx, mw)
+        T["tool"] = tt
+        if not text: T.update(state="failed", error=err); self.save(); return
+        head = text.strip().split("\n", 1)[0].upper()
+        if not mw and head.startswith("FIXED") and "\n---" in text:
+            note, fixed = text.split("\n---", 1)
+            S["merge"]["before_test"] = S["merge"]["answer"]; S["merge"]["answer"] = fixed.strip(); text = note.strip()
+        T.update(state="done", answer=text, passed=not head.startswith("FAIL")); self.save()
 
     def _column(self, k, threads):
         [t.join() for t in threads]
@@ -879,13 +926,13 @@ def start_flow(home, kind, q, n, thread, ctx="", cwd=None, mix=None, auto=False)
 
 
 def remerge(home, rid):
-    """Run a Team's merge again (after Codex ran out, say), on the work its agents already did."""
+    """Run a Team's merge (and its test) again (after Codex ran out, say), on the work its agents already did."""
     s = json.load(open(os.path.join(home, "tournaments", rid + ".json")))
     if s.get("kind") != "team": raise ValueError("only Team runs")
     t = Team.__new__(Team)
     t.s, t.id, t.dir, t.ctx, t.project = s, rid, os.path.join(home, "tournaments"), "", s.get("project")
     t.sem = threading.Semaphore(AT_ONCE)
-    s.update(status="running", merge={"state": "waiting", "answer": None, "error": None}); s.pop("blind", None); s.pop("result", None); t.save()
+    s.update(status="running", merge={"state": "waiting", "answer": None, "error": None}); s.pop("blind", None); s.pop("test", None); s.pop("result", None); t.save()
     def go():
         try: t._merge_all()
         except Exception as e: s.update(status="failed", error=str(e)[:300]); t.save()
